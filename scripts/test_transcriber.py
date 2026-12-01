@@ -36,6 +36,8 @@ def main() -> None:
         help="Ruta al modelo ONNX de embeddings de voz",
     )
     parser.add_argument("--speakers", type=int, default=-1, help="Número fijo de hablantes (-1 = automático)")
+    parser.add_argument("--threshold", type=float, default=0.90, help="Umbral de clustering FastClustering (default 0.90)")
+    parser.add_argument("--max-speakers", type=int, default=6, help="Máximo de hablantes permitidos en modo automático")
     args = parser.parse_args()
 
     import os
@@ -62,6 +64,8 @@ def main() -> None:
         report_token_error=pool.report_error,
         session_meta={"session_id": "test_fase2", "source": "CLI_TEST", "titulo": Path(args.audio).stem},
         num_clusters=args.speakers,
+        diarize_threshold=args.threshold,
+        max_speakers=args.max_speakers,
     )
 
     elapsed = time.perf_counter() - t0

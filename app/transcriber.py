@@ -35,7 +35,9 @@ log = get_logger("transcriber")
 
 DEFAULT_GROQ_MODEL = "whisper-large-v3-turbo"
 DEFAULT_LANGUAGE = "es"
-DEFAULT_PROMPT = "Reunión empresarial en español."
+DEFAULT_PROMPT = ""
+DEFAULT_DIARIZE_THRESHOLD = 0.90
+DEFAULT_MAX_SPEAKERS = 6
 MAX_FLAC_BYTES = 23 * 1024 * 1024  # Margen seguro bajo el límite de 25 MB de Groq
 BASE_CHUNK_SECONDS = 720           # 12 minutos base por fragmento FLAC
 BLOCK_SECONDS = 600                # Bloques de 10 minutos en salida JSON / MD
@@ -272,15 +274,17 @@ def _transcribe_single_chunk(
         try:
             client = Groq(api_key=token.api_key)
             with open(chunk.path, "rb") as f:
-                resp = client.audio.transcriptions.create(
-                    file=(chunk.path.name, f.read()),
-                    model=model,
-                    language=language,
-                    prompt=prompt,
-                    response_format="verbose_json",
-                    timestamp_granularities=["word", "segment"],
-                    temperature=0.0,
-                )
+                kwargs = {
+                    "file": (chunk.path.name, f.read()),
+                    "model": model,
+                    "language": language,
+                    "response_format": "verbose_json",
+                    "timestamp_granularities": ["word", "segment"],
+                    "temperature": 0.0,
+                }
+                if prompt:
+                    kwargs["prompt"] = prompt
+                resp = client.audio.transcriptions.create(**kwargs)
 
             words_out = []
             for w in (_attr(resp, "words") or []):
@@ -397,22 +401,13 @@ def _read_wav_float32(wav_path: Path) -> tuple[np.ndarray, int]:
     return samples, sample_rate
 
 
-def diarize_wav(
-    wav_path: Path,
+def _build_diarizer(
     segmentation_model: Path,
     embedding_model: Path,
-    num_clusters: int = -1,
-    threshold: float = 0.5,
-    num_threads: int = 1,
-) -> list[dict]:
-    """Ejecuta diarización offline con sherpa-onnx sobre WAV 16 kHz mono."""
-    if not segmentation_model.exists():
-        raise FileNotFoundError(f"Modelo de segmentación no encontrado: {segmentation_model}")
-    if not embedding_model.exists():
-        raise FileNotFoundError(f"Modelo de embeddings no encontrado: {embedding_model}")
-
-    samples, sample_rate = _read_wav_float32(wav_path)
-
+    num_clusters: int,
+    threshold: float,
+    num_threads: int,
+) -> sherpa_onnx.OfflineSpeakerDiarization:
     config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
         segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
             pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
@@ -432,20 +427,54 @@ def diarize_wav(
             num_clusters=num_clusters,
             threshold=threshold,
         ),
-        min_duration_on=0.3,
+        min_duration_on=0.6,
         min_duration_off=0.5,
     )
+    return sherpa_onnx.OfflineSpeakerDiarization(config)
+
+
+def diarize_wav(
+    wav_path: Path,
+    segmentation_model: Path,
+    embedding_model: Path,
+    num_clusters: int = -1,
+    threshold: float = DEFAULT_DIARIZE_THRESHOLD,
+    max_speakers: int = DEFAULT_MAX_SPEAKERS,
+    num_threads: int = 1,
+) -> list[dict]:
+    """Ejecuta diarización offline con sherpa-onnx sobre WAV 16 kHz mono."""
+    if not segmentation_model.exists():
+        raise FileNotFoundError(f"Modelo de segmentación no encontrado: {segmentation_model}")
+    if not embedding_model.exists():
+        raise FileNotFoundError(f"Modelo de embeddings no encontrado: {embedding_model}")
+
+    samples, sample_rate = _read_wav_float32(wav_path)
 
     diarizer = None
     try:
-        diarizer = sherpa_onnx.OfflineSpeakerDiarization(config)
+        diarizer = _build_diarizer(segmentation_model, embedding_model, num_clusters, threshold, num_threads)
         if sample_rate != diarizer.sample_rate:
             raise ValueError(
                 f"Sample rate inválido {sample_rate} Hz (sherpa-onnx espera {diarizer.sample_rate} Hz)"
             )
 
-        log.info(f"Ejecutando diarización sherpa-onnx ({len(samples) / sample_rate:.1f}s)...")
+        log.info(
+            f"Ejecutando diarización sherpa-onnx ({len(samples) / sample_rate:.1f}s, "
+            f"num_clusters={num_clusters}, threshold={threshold})..."
+        )
         result = diarizer.process(samples)
+
+        # Red de seguridad si en modo automático sobre-segmenta por encima de max_speakers
+        if num_clusters <= 0 and max_speakers > 0 and result.num_speakers > max_speakers:
+            log.warning(
+                f"Detectados {result.num_speakers} hablantes (> max_speakers={max_speakers}); "
+                f"reagrupando con num_clusters={max_speakers}..."
+            )
+            del diarizer
+            gc.collect()
+            diarizer = _build_diarizer(segmentation_model, embedding_model, max_speakers, threshold, num_threads)
+            result = diarizer.process(samples)
+
         sorted_segs = result.sort_by_start_time()
         diar_out = [
             {
@@ -667,7 +696,8 @@ def transcribe_audio_file(
     language: str = DEFAULT_LANGUAGE,
     prompt: str = DEFAULT_PROMPT,
     num_clusters: int = -1,
-    diarize_threshold: float = 0.5,
+    diarize_threshold: float = DEFAULT_DIARIZE_THRESHOLD,
+    max_speakers: int = DEFAULT_MAX_SPEAKERS,
 ) -> dict:
     """
     Ejecuta el pipeline completo V2 sobre un archivo de audio y guarda
@@ -699,6 +729,7 @@ def transcribe_audio_file(
             embedding_model=embedding_model,
             num_clusters=num_clusters,
             threshold=diarize_threshold,
+            max_speakers=max_speakers,
             num_threads=1,
         )
 
