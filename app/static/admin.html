@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Murmullo — Administración</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 24px; }
+    .sub { color: var(--muted); margin: 0 0 24px; font-size: 14px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 20px; margin-bottom: 20px;
+    }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input {
+      background: #0b1220; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 12px; font-size: 14px; flex: 1; min-width: 180px;
+    }
+    button {
+      background: var(--accent); color: #082f49; border: none; border-radius: 8px;
+      padding: 10px 16px; font-weight: 600; cursor: pointer; font-size: 14px;
+    }
+    button.secondary { background: #334155; color: var(--text); }
+    button.danger { background: var(--err); color: #fff; }
+    button.sm { padding: 6px 10px; font-size: 12px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+    .tab { background: #1e293b; color: var(--muted); border: 1px solid var(--border); }
+    .tab.active { background: var(--accent); color: #082f49; border-color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+    code { background: #0b1220; padding: 3px 6px; border-radius: 6px; font-size: 12px; }
+    .badge { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; display: inline-block; }
+    .b-ok { background: rgba(34,197,94,.18); color: #4ade80; }
+    .b-warn { background: rgba(245,158,11,.18); color: #fbbf24; }
+    .b-off { background: rgba(239,68,68,.18); color: #f87171; }
+    .hidden { display: none; }
+    .msg { margin-top: 10px; font-size: 13px; color: var(--warn); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Murmullo — Panel de Administración</h1>
+  <p class="sub">Gestión de <code>user_key</code> (usuarios), pool de tokens Groq (rotación equitativa diaria) y llaves por <code>source</code>.</p>
+
+  <div id="loginBox" class="card">
+    <div class="row">
+      <input id="adminKeyInput" type="password" placeholder="Ingresa ADMIN_PANEL_KEY" />
+      <button onclick="login()">Entrar</button>
+    </div>
+    <div id="loginMsg" class="msg"></div>
+  </div>
+
+  <div id="panel" class="hidden">
+    <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+      <div class="tabs">
+        <button class="tab active" id="tabGroq" onclick="switchTab('groq')">Tokens Groq</button>
+        <button class="tab" id="tabUsers" onclick="switchTab('users')">Usuarios (user_key)</button>
+        <button class="tab" id="tabSources" onclick="switchTab('sources')">Herramientas (api_keys)</button>
+      </div>
+      <button class="secondary sm" onclick="logout()">Cerrar sesión</button>
+    </div>
+
+    <!-- Sección Tokens Groq -->
+    <div id="secGroq" class="card">
+      <h2 style="margin-top:0;font-size:18px;">Pool de Tokens Groq (orden alfabético por ronda diaria)</h2>
+      <div class="row">
+        <input id="groqName" placeholder="Nombre (ej: Cuenta 01 - Miguel)" />
+        <input id="groqEmail" type="email" placeholder="Correo referente (ej: cuenta@gmail.com)" />
+        <input id="groqKey" type="password" placeholder="Token Groq (gsk_...)" />
+        <button onclick="addGroqToken()">Agregar Token</button>
+      </div>
+      <div id="groqMsg" class="msg"></div>
+      <table>
+        <thead>
+          <tr>
+            <th>Nombre</th>
+            <th>Correo</th>
+            <th>Token</th>
+            <th>Estado</th>
+            <th>Usos Hoy</th>
+            <th>Total</th>
+            <th>Último Uso</th>
+            <th>Acciones</th>
+          </tr>
+        </thead>
+        <tbody id="groqBody"></tbody>
+      </table>
+    </div>
+
+    <!-- Sección Usuarios -->
+    <div id="secUsers" class="card hidden">
+      <h2 style="margin-top:0;font-size:18px;">Usuarios (copiar <code>user_key</code> a Operarios ERP)</h2>
+      <div class="row">
+        <input id="userDesc" placeholder="Nombre / descripción (ej: Miguel Loayza - Admin ERP)" />
+        <button onclick="addUser()">Generar user_key</button>
+      </div>
+      <div id="userMsg" class="msg"></div>
+      <table>
+        <thead>
+          <tr>
+            <th>Descripción</th>
+            <th>user_key</th>
+            <th>Estado</th>
+            <th>Creado</th>
+            <th>Acciones</th>
+          </tr>
+        </thead>
+        <tbody id="usersBody"></tbody>
+      </table>
+    </div>
+
+    <!-- Sección API Keys -->
+    <div id="secSources" class="card hidden">
+      <h2 style="margin-top:0;font-size:18px;">Herramientas / Sources (<code>X-Murmullo-Key</code>)</h2>
+      <div class="row">
+        <input id="srcName" placeholder="Source (ej: ANDROID_CLIENTE1)" />
+        <input id="srcDesc" placeholder="Descripción" />
+        <button onclick="addApiKey()">Generar API Key</button>
+      </div>
+      <div id="srcMsg" class="msg"></div>
+      <table>
+        <thead>
+          <tr>
+            <th>Source</th>
+            <th>Descripción</th>
+            <th>api_key</th>
+            <th>Estado</th>
+            <th>Acciones</th>
+          </tr>
+        </thead>
+        <tbody id="sourcesBody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const STORAGE_KEY = 'murmullo_admin_key';
+
+function getAdminKey() {
+  return sessionStorage.getItem(STORAGE_KEY) || '';
+}
+
+async function apiFetch(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {}, {
+    'X-Admin-Key': getAdminKey(),
+    'Content-Type': 'application/json',
+  });
+  const res = await fetch(url, Object.assign({}, opts, { headers }));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `Error HTTP ${res.status}`);
+  return data;
+}
+
+async function login() {
+  const val = document.getElementById('adminKeyInput').value.trim();
+  if (!val) return;
+  sessionStorage.setItem(STORAGE_KEY, val);
+  try {
+    await refreshAll();
+    document.getElementById('loginBox').classList.add('hidden');
+    document.getElementById('panel').classList.remove('hidden');
+    document.getElementById('loginMsg').textContent = '';
+  } catch (e) {
+    sessionStorage.removeItem(STORAGE_KEY);
+    document.getElementById('loginMsg').textContent = e.message;
+  }
+}
+
+function logout() {
+  sessionStorage.removeItem(STORAGE_KEY);
+  location.reload();
+}
+
+function switchTab(tab) {
+  document.getElementById('secGroq').classList.toggle('hidden', tab !== 'groq');
+  document.getElementById('secUsers').classList.toggle('hidden', tab !== 'users');
+  document.getElementById('secSources').classList.toggle('hidden', tab !== 'sources');
+  document.getElementById('tabGroq').classList.toggle('active', tab === 'groq');
+  document.getElementById('tabUsers').classList.toggle('active', tab === 'users');
+  document.getElementById('tabSources').classList.toggle('active', tab === 'sources');
+}
+
+function copyText(txt, btn) {
+  navigator.clipboard.writeText(txt);
+  const orig = btn.textContent;
+  btn.textContent = 'Copiado';
+  setTimeout(() => btn.textContent = orig, 1200);
+}
+
+async function refreshAll() {
+  await Promise.all([loadGroqTokens(), loadUsers(), loadSources()]);
+}
+
+async function loadGroqTokens() {
+  const data = await apiFetch('/api/admin/groq-tokens');
+  const tbody = document.getElementById('groqBody');
+  tbody.innerHTML = '';
+  for (const t of data.tokens) {
+    const inCooldown = t.cooldown_until && new Date(t.cooldown_until.replace(' ', 'T') + 'Z') > new Date();
+    const badge = !t.active
+      ? '<span class="badge b-off">Inactivo</span>'
+      : (inCooldown ? '<span class="badge b-warn">Cooldown</span>' : '<span class="badge b-ok">Activo</span>');
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><strong>${escapeHtml(t.name)}</strong>${t.last_error ? `<div style="color:#f87171;font-size:11px;">${escapeHtml(t.last_error)}</div>` : ''}</td>
+      <td>${escapeHtml(t.email)}</td>
+      <td><code>${escapeHtml(t.api_key_masked)}</code></td>
+      <td>${badge}</td>
+      <td><strong>${t.effective_uses_today ?? t.uses_today ?? 0}</strong></td>
+      <td>${t.total_uses ?? 0}</td>
+      <td>${t.last_used_at ? escapeHtml(t.last_used_at) : '-'}</td>
+      <td class="row">
+        <button class="secondary sm" onclick="toggleGroq('${t.id}', ${!t.active})">${t.active ? 'Desactivar' : 'Activar'}</button>
+        ${inCooldown || t.last_error ? `<button class="secondary sm" onclick="clearCooldown('${t.id}')">Limpiar error</button>` : ''}
+        <button class="danger sm" onclick="delGroq('${t.id}')">Eliminar</button>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  }
+}
+
+async function addGroqToken() {
+  const msg = document.getElementById('groqMsg');
+  msg.textContent = '';
+  try {
+    await apiFetch('/api/admin/groq-tokens', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: document.getElementById('groqName').value,
+        email: document.getElementById('groqEmail').value,
+        api_key: document.getElementById('groqKey').value,
+      }),
+    });
+    document.getElementById('groqName').value = '';
+    document.getElementById('groqEmail').value = '';
+    document.getElementById('groqKey').value = '';
+    await loadGroqTokens();
+  } catch (e) { msg.textContent = e.message; }
+}
+
+async function toggleGroq(id, active) {
+  await apiFetch(`/api/admin/groq-tokens/${id}`, { method: 'PATCH', body: JSON.stringify({ active }) });
+  await loadGroqTokens();
+}
+
+async function clearCooldown(id) {
+  await apiFetch(`/api/admin/groq-tokens/${id}`, { method: 'PATCH', body: JSON.stringify({ clear_cooldown: true, active: true }) });
+  await loadGroqTokens();
+}
+
+async function delGroq(id) {
+  if (!confirm('¿Eliminar este token de Groq?')) return;
+  await apiFetch(`/api/admin/groq-tokens/${id}`, { method: 'DELETE' });
+  await loadGroqTokens();
+}
+
+async function loadUsers() {
+  const data = await apiFetch('/api/admin/users');
+  const tbody = document.getElementById('usersBody');
+  tbody.innerHTML = '';
+  for (const u of data.users) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${escapeHtml(u.description)}</td>
+      <td><code>${escapeHtml(u.user_key)}</code> <button class="secondary sm" onclick="copyText('${u.user_key}', this)">Copiar</button></td>
+      <td>${u.active ? '<span class="badge b-ok">Activo</span>' : '<span class="badge b-off">Inactivo</span>'}</td>
+      <td>${escapeHtml(u.created_at)}</td>
+      <td><button class="secondary sm" onclick="toggleUser('${u.id}', ${!u.active})">${u.active ? 'Desactivar' : 'Activar'}</button></td>
+    `;
+    tbody.appendChild(tr);
+  }
+}
+
+async function addUser() {
+  const msg = document.getElementById('userMsg');
+  msg.textContent = '';
+  try {
+    await apiFetch('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify({ description: document.getElementById('userDesc').value }),
+    });
+    document.getElementById('userDesc').value = '';
+    await loadUsers();
+  } catch (e) { msg.textContent = e.message; }
+}
+
+async function toggleUser(id, active) {
+  await apiFetch(`/api/admin/users/${id}`, { method: 'PATCH', body: JSON.stringify({ active }) });
+  await loadUsers();
+}
+
+async function loadSources() {
+  const data = await apiFetch('/api/admin/api-keys');
+  const tbody = document.getElementById('sourcesBody');
+  tbody.innerHTML = '';
+  for (const k of data.api_keys) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><strong>${escapeHtml(k.source)}</strong></td>
+      <td>${escapeHtml(k.description || '')}</td>
+      <td><code>${escapeHtml(k.api_key)}</code> <button class="secondary sm" onclick="copyText('${k.api_key}', this)">Copiar</button></td>
+      <td>${k.active ? '<span class="badge b-ok">Activo</span>' : '<span class="badge b-off">Inactivo</span>'}</td>
+      <td><button class="secondary sm" onclick="toggleSource('${k.id}', ${!k.active})">${k.active ? 'Desactivar' : 'Activar'}</button></td>
+    `;
+    tbody.appendChild(tr);
+  }
+}
+
+async function addApiKey() {
+  const msg = document.getElementById('srcMsg');
+  msg.textContent = '';
+  try {
+    await apiFetch('/api/admin/api-keys', {
+      method: 'POST',
+      body: JSON.stringify({
+        source: document.getElementById('srcName').value,
+        description: document.getElementById('srcDesc').value,
+      }),
+    });
+    document.getElementById('srcName').value = '';
+    document.getElementById('srcDesc').value = '';
+    await loadSources();
+  } catch (e) { msg.textContent = e.message; }
+}
+
+async function toggleSource(id, active) {
+  await apiFetch(`/api/admin/api-keys/${id}`, { method: 'PATCH', body: JSON.stringify({ active }) });
+  await loadSources();
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+if (getAdminKey()) {
+  refreshAll().then(() => {
+    document.getElementById('loginBox').classList.add('hidden');
+    document.getElementById('panel').classList.remove('hidden');
+  }).catch(() => sessionStorage.removeItem(STORAGE_KEY));
+}
+</script>
+</body>
+</html>
