@@ -157,6 +157,12 @@ CREATE TABLE api_keys (
 );
 ```
 
+> [!IMPORTANT]
+> **`user_key` es la ÚNICA frontera de propiedad y aislamiento:**
+> - `api_key` → identifica qué herramienta realiza la petición (`source`: `ERP_PITAYA`, `RELOJ_PITAYA`, `ANDROID_CLIENTE1`).
+> - `user_key` → **obligatorio** en creación y consultas de sesiones (`X-Murmullo-User` o `user_key`). Un usuario ve **todas sus sesiones** sin importar desde qué `source` las creó (p. ej. graba en el Reloj y lo ve en el Reloj y en el ERP).
+> - **Prohibido** listar o consultar sesiones únicamente por `source` sin `user_key`: así varios usuarios usando la misma app (`RELOJ_PITAYA`) nunca pueden ver las sesiones de otro usuario.
+
 ### 3.3 Tabla `groq_tokens` — pool de tokens Groq con rotación equitativa diaria (NUEVO en V2)
 ```sql
 CREATE TABLE groq_tokens (

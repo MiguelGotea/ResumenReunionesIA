@@ -27,7 +27,7 @@ def main() -> None:
     parser.add_argument("--base-url", default="http://127.0.0.1:8888", help="URL base del servicio")
     parser.add_argument("--erp-key", default=os.getenv("MURMULLO_KEY_ERP", ""), help="API key ERP_PITAYA")
     parser.add_argument("--reloj-key", default=os.getenv("MURMULLO_KEY_RELOJ", ""), help="API key RELOJ_PITAYA")
-    parser.add_argument("--user-key", default="", help="user_key opcional creada en /admin")
+    parser.add_argument("--user-key", required=True, help="user_key obligatoria creada en /admin (uk_...)")
     parser.add_argument("--audio", default="/opt/resumen-reuniones-ia/audio/20/final.mp3", help="Audio real para probar")
     parser.add_argument("--cleanup-audio", action="store_true", help="Borrar audio físico al finalizar prueba")
     args = parser.parse_args()
@@ -40,7 +40,7 @@ def main() -> None:
         raise SystemExit(f"❌ No existe archivo de audio: {audio_path}")
 
     base = args.base_url.rstrip("/")
-    erp_headers = {"X-Murmullo-Key": args.erp_key}
+    erp_headers = {"X-Murmullo-Key": args.erp_key, "X-Murmullo-User": args.user_key}
 
     # 1) Health check
     r_h = requests.get(f"{base}/health", timeout=10)
@@ -48,9 +48,11 @@ def main() -> None:
     print(f"1. Health OK: {r_h.json()}")
 
     # 2) Crear sesión
-    payload = {"titulo": f"E2E Fase 5 ({audio_path.parent.name})", "descripcion": "Prueba real"}
-    if args.user_key:
-        payload["user_key"] = args.user_key
+    payload = {
+        "titulo": f"E2E Fase 5 ({audio_path.parent.name})",
+        "descripcion": "Prueba real",
+        "user_key": args.user_key,
+    }
 
     r_create = requests.post(f"{base}/api/sessions", json=payload, headers=erp_headers, timeout=15)
     r_create.raise_for_status()
@@ -59,15 +61,15 @@ def main() -> None:
     token = sess["token"]
     print(f"2. Sesión creada: {session_id} | URL: {sess['recording_url']}")
 
-    # 3) Verificar aislamiento de source con Reloj si se proporcionó llave
+    # 3) Verificar prohibición de listar sin user_key (401)
     if args.reloj_key:
-        r_cross = requests.get(
-            f"{base}/api/sessions/{session_id}",
+        r_no_user = requests.get(
+            f"{base}/api/sessions",
             headers={"X-Murmullo-Key": args.reloj_key},
             timeout=10,
         )
-        assert r_cross.status_code == 403, f"Se esperaba 403 cross-source, obtuvo {r_cross.status_code}"
-        print("3. Aislamiento cross-source (403) verificado OK")
+        assert r_no_user.status_code == 401, f"Se esperaba 401 sin user_key, obtuvo {r_no_user.status_code}"
+        print("3. Bloqueo de listado sin user_key (401) verificado OK")
 
     # 4) Subir audio como fragmento 1 y finalizar
     mime = "audio/mpeg" if audio_path.suffix.lower() == ".mp3" else "audio/webm"

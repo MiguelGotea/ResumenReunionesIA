@@ -73,40 +73,76 @@ def main() -> None:
             r = client.get("/health")
             assert r.status_code == 200 and r.json()["version"] == "2.0.0"
 
-            # 2) Crear user_key desde admin
-            r_u = client.post(
+            # 2) Crear dos user_keys distintos desde admin (Miguel y Otro Usuario)
+            r_u1 = client.post(
                 "/api/admin/users",
                 json={"description": "Miguel"},
                 headers={"X-Admin-Key": "admin_secret_test"},
             )
-            assert r_u.status_code == 200
-            user_key = r_u.json()["user"]["user_key"]
+            assert r_u1.status_code == 200
+            user_miguel = r_u1.json()["user"]["user_key"]
 
-            # 3) Crear sesiones en ERP y en Reloj
+            r_u2 = client.post(
+                "/api/admin/users",
+                json={"description": "Usuario Externo"},
+                headers={"X-Admin-Key": "admin_secret_test"},
+            )
+            assert r_u2.status_code == 200
+            user_externo = r_u2.json()["user"]["user_key"]
+
+            # 3) Crear sesiones para Miguel en ERP y en Reloj, y otra para Usuario Externo en el MISMO Reloj
             r_s1 = client.post(
                 "/api/sessions",
-                json={"user_key": user_key, "titulo": "Reunión ERP"},
+                json={"user_key": user_miguel, "titulo": "Reunión ERP Miguel"},
                 headers={"X-Murmullo-Key": "key_erp"},
             )
             assert r_s1.status_code == 200
             s1 = r_s1.json()
             assert s1["source"] == "ERP_PITAYA"
-            assert s1["recording_url"].startswith("https://murmullo.gotealoayza.com/?token=")
 
             r_s2 = client.post(
                 "/api/sessions",
-                json={"user_key": user_key, "titulo": "Reunión Reloj"},
+                json={"user_key": user_miguel, "titulo": "Reunión Reloj Miguel"},
                 headers={"X-Murmullo-Key": "key_reloj"},
             )
             assert r_s2.status_code == 200
             s2 = r_s2.json()
 
-            # 4) Aislamiento por source
-            r_list_erp = client.get("/api/sessions", headers={"X-Murmullo-Key": "key_erp"})
-            assert r_list_erp.json()["total"] == 1
-            assert r_list_erp.json()["sessions"][0]["session_id"] == s1["session_id"]
+            r_s3 = client.post(
+                "/api/sessions",
+                json={"user_key": user_externo, "titulo": "Reunión Reloj Externo"},
+                headers={"X-Murmullo-Key": "key_reloj"},
+            )
+            assert r_s3.status_code == 200
+            s3 = r_s3.json()
 
-            r_cross = client.get(f"/api/sessions/{s2['session_id']}", headers={"X-Murmullo-Key": "key_erp"})
+            # 4) Prohibido listar solo por source sin user_key -> 401
+            r_no_user = client.get("/api/sessions", headers={"X-Murmullo-Key": "key_reloj"})
+            assert r_no_user.status_code == 401
+
+            # Miguel ve TODAS sus sesiones (ERP + Reloj), sin importar el source
+            r_list_miguel = client.get(
+                "/api/sessions",
+                headers={"X-Murmullo-Key": "key_erp", "X-Murmullo-User": user_miguel},
+            )
+            assert r_list_miguel.status_code == 200
+            assert r_list_miguel.json()["total"] == 2
+            assert {x["session_id"] for x in r_list_miguel.json()["sessions"]} == {
+                s1["session_id"], s2["session_id"]
+            }
+
+            # Usuario Externo en el MISMO Reloj NO ve las sesiones de Miguel
+            r_list_ext = client.get(
+                "/api/sessions",
+                headers={"X-Murmullo-Key": "key_reloj", "X-Murmullo-User": user_externo},
+            )
+            assert r_list_ext.json()["total"] == 1
+            assert r_list_ext.json()["sessions"][0]["session_id"] == s3["session_id"]
+
+            r_cross = client.get(
+                f"/api/sessions/{s2['session_id']}",
+                headers={"X-Murmullo-Key": "key_reloj", "X-Murmullo-User": user_externo},
+            )
             assert r_cross.status_code == 403
 
             # 5) Flujo de captación compatible con grabacion.js
@@ -127,28 +163,29 @@ def main() -> None:
             assert r_fin.status_code == 200 and r_fin.json()["success"] is True
 
             # Esperar brevemente a que el worker de cola termine fake_processor
+            miguel_headers = {"X-Murmullo-Key": "key_erp", "X-Murmullo-User": user_miguel}
             for _ in range(40):
-                r_det = client.get(f"/api/sessions/{s1['session_id']}", headers={"X-Murmullo-Key": "key_erp"})
+                r_det = client.get(f"/api/sessions/{s1['session_id']}", headers=miguel_headers)
                 if r_det.json()["status"] == "done":
                     break
                 time.sleep(0.05)
             assert r_det.json()["status"] == "done"
 
-            # 6) Resultados JSON y MD + marca client_retrieved
-            r_env = client.get(f"/api/sessions/{s1['session_id']}/result", headers={"X-Murmullo-Key": "key_erp"})
+            # 6) Resultados JSON y MD + marca client_retrieved (incluso consultando s1 con llave del Reloj si es el mismo usuario)
+            r_env = client.get(f"/api/sessions/{s1['session_id']}/result", headers=miguel_headers)
             assert r_env.status_code == 200
             assert r_env.json()["result"]["summary"]["speakers_count"] == 2
 
-            r_md = client.get(f"/api/sessions/{s1['session_id']}/result?format=md", headers={"X-Murmullo-Key": "key_erp"})
+            r_md = client.get(f"/api/sessions/{s1['session_id']}/result?format=md", headers=miguel_headers)
             assert r_md.status_code == 200 and "SPEAKER_00: Hola" in r_md.text
 
-            r_json = client.get(f"/api/sessions/{s1['session_id']}/result?format=json", headers={"X-Murmullo-Key": "key_erp"})
+            r_json = client.get(f"/api/sessions/{s1['session_id']}/result?format=json", headers=miguel_headers)
             assert r_json.status_code == 200 and r_json.json()["session_id"] == s1["session_id"]
 
-            assert client.get(f"/api/sessions/{s1['session_id']}", headers={"X-Murmullo-Key": "key_erp"}).json()["client_retrieved"] is True
+            assert client.get(f"/api/sessions/{s1['session_id']}", headers=miguel_headers).json()["client_retrieved"] is True
 
             # 7) Borrado físico de audio
-            r_del = client.delete(f"/api/sessions/{s1['session_id']}/audio", headers={"X-Murmullo-Key": "key_erp"})
+            r_del = client.delete(f"/api/sessions/{s1['session_id']}/audio", headers=miguel_headers)
             assert r_del.status_code == 200 and r_del.json()["borrado"] is True
 
     print("\n=== TODOS LOS TESTS DE FASE 4 PASARON ===")

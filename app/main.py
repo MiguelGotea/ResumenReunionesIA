@@ -138,6 +138,7 @@ def create_app(
     )
 
     require_api_key = auth.make_api_key_dependency(lambda: resolved_db)
+    require_user_key = auth.make_user_key_dependency(lambda: resolved_db)
     static_dir = Path(__file__).parent / "static"
 
     application.include_router(
@@ -148,7 +149,7 @@ def create_app(
         )
     )
 
-    # ── Gestión de sesiones (multi-cliente con X-Murmullo-Key) ────────────────
+    # ── Gestión de sesiones (multi-app con propiedad estricta por user_key) ───
 
     @application.post("/api/sessions")
     async def crear_sesion(
@@ -156,7 +157,12 @@ def create_app(
         x_murmullo_user: Optional[str] = Header(None, alias="X-Murmullo-User"),
         api_rec: dict = Depends(require_api_key),
     ):
-        raw_user_key = body.user_key or x_murmullo_user
+        raw_user_key = (body.user_key or x_murmullo_user or "").strip()
+        if not raw_user_key:
+            raise HTTPException(
+                status_code=422,
+                detail="user_key es obligatorio (en body.user_key o header X-Murmullo-User)",
+            )
         valid_uk = await auth.validate_optional_user_key(resolved_db, raw_user_key)
         created = await sessions.create_session(
             resolved_db,
@@ -172,16 +178,19 @@ def create_app(
     @application.get("/api/sessions")
     async def listar_sesiones(
         status: Optional[str] = Query(None),
-        user_key: Optional[str] = Query(None),
+        source: Optional[str] = Query(None),
         since: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
-        api_rec: dict = Depends(require_api_key),
+        _api_rec: dict = Depends(require_api_key),
+        valid_uk: str = Depends(require_user_key),
     ):
+        # Siempre filtra por `user_key` sin importar de qué `source` provenga la sesión.
+        # Prohibido listar sesiones solo por `source`.
         rows, total = await database.list_sessions(
             resolved_db,
-            source=api_rec["source"],
-            user_key=user_key,
+            source=source.strip() if source else None,
+            user_key=valid_uk,
             status=status,
             since=since,
             limit=limit,
@@ -195,9 +204,10 @@ def create_app(
     @application.get("/api/sessions/{session_id}")
     async def detalle_sesion(
         session_id: str,
-        api_rec: dict = Depends(require_api_key),
+        _api_rec: dict = Depends(require_api_key),
+        valid_uk: str = Depends(require_user_key),
     ):
-        rec = await sessions.require_session_for_client(resolved_db, session_id, api_rec["source"])
+        rec = await sessions.require_session_for_user(resolved_db, session_id, valid_uk)
         data = sessions.format_session_summary(rec)
         if rec["status"] == "done":
             data["result_urls"] = {
@@ -210,9 +220,10 @@ def create_app(
     async def resultado_sesion(
         session_id: str,
         format: Optional[str] = Query(None, pattern="^(json|md)$"),
-        api_rec: dict = Depends(require_api_key),
+        _api_rec: dict = Depends(require_api_key),
+        valid_uk: str = Depends(require_user_key),
     ):
-        rec = await sessions.require_session_for_client(resolved_db, session_id, api_rec["source"])
+        rec = await sessions.require_session_for_user(resolved_db, session_id, valid_uk)
         if rec["status"] != "done":
             raise HTTPException(
                 status_code=409,
@@ -270,9 +281,10 @@ def create_app(
     @application.delete("/api/sessions/{session_id}/audio")
     async def borrar_audio_sesion(
         session_id: str,
-        api_rec: dict = Depends(require_api_key),
+        _api_rec: dict = Depends(require_api_key),
+        valid_uk: str = Depends(require_user_key),
     ):
-        await sessions.require_session_for_client(resolved_db, session_id, api_rec["source"])
+        await sessions.require_session_for_user(resolved_db, session_id, valid_uk)
         borrado = audio_module.delete_audio(session_id, audio_root=resolved_audio)
         await database.update_session_fields(resolved_db, session_id, audio_deleted=1)
         return JSONResponse({
@@ -381,11 +393,12 @@ def create_app(
     @application.post("/api/reprocesar/{token}")
     async def reprocesar_sesion(
         token: str,
-        api_rec: dict = Depends(require_api_key),
+        _api_rec: dict = Depends(require_api_key),
+        valid_uk: str = Depends(require_user_key),
     ):
         rec = await sessions.require_session_by_token(resolved_db, token)
-        if rec["source"] != api_rec["source"]:
-            raise HTTPException(status_code=403, detail="Sesión pertenece a otro source")
+        if not rec.get("user_key") or rec["user_key"] != valid_uk:
+            raise HTTPException(status_code=403, detail="Sesión pertenece a otro usuario")
         if rec.get("audio_deleted"):
             raise HTTPException(status_code=409, detail="No se puede reprocesar: el audio fue borrado")
 
@@ -422,9 +435,10 @@ def create_app(
     @application.delete("/api/audio/{session_id}")
     async def borrar_audio_legacy(
         session_id: str,
-        api_rec: dict = Depends(require_api_key),
+        _api_rec: dict = Depends(require_api_key),
+        valid_uk: str = Depends(require_user_key),
     ):
-        await sessions.require_session_for_client(resolved_db, session_id, api_rec["source"])
+        await sessions.require_session_for_user(resolved_db, session_id, valid_uk)
         borrado = audio_module.delete_audio(session_id, audio_root=resolved_audio)
         await database.update_session_fields(resolved_db, session_id, audio_deleted=1)
         return JSONResponse({

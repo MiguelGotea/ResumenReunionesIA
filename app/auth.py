@@ -8,7 +8,7 @@ import hmac
 from pathlib import Path
 from typing import Callable, Optional
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Query
 
 from . import database
 
@@ -27,6 +27,31 @@ def make_api_key_dependency(get_db_path: Callable[[], Path]):
         return rec
 
     return require_api_key
+
+
+def make_user_key_dependency(get_db_path: Callable[[], Path]):
+    """
+    Crea la dependencia FastAPI para exigir una `user_key` válida
+    (vía header `X-Murmullo-User` o query `?user_key=`).
+    """
+
+    async def require_user_key(
+        x_murmullo_user: Optional[str] = Header(None, alias="X-Murmullo-User"),
+        user_key: Optional[str] = Query(None),
+    ) -> str:
+        raw = (x_murmullo_user or user_key or "").strip()
+        if not raw:
+            raise HTTPException(
+                status_code=401,
+                detail="Se requiere user_key (header X-Murmullo-User o query user_key). "
+                       "No se permite listar sesiones solo por source.",
+            )
+        user = await database.get_user_by_key(get_db_path(), raw)
+        if not user:
+            raise HTTPException(status_code=403, detail="user_key no encontrada o inactiva")
+        return raw
+
+    return require_user_key
 
 
 def make_admin_key_dependency(get_admin_key: Callable[[], str]):

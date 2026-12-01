@@ -132,13 +132,13 @@ async def require_session_by_token(db_path: Path, token: str) -> dict:
     return rec
 
 
-async def require_session_for_client(db_path: Path, session_id: str, source: str) -> dict:
-    """Obtiene una sesión verificando que pertenezca al `source` del cliente."""
+async def require_session_for_user(db_path: Path, session_id: str, user_key: str) -> dict:
+    """Obtiene una sesión verificando que pertenezca al `user_key` dueño (sin importar el source)."""
     rec = await database.get_session_by_id(db_path, session_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Sesión no encontrada")
-    if rec["source"] != source:
-        raise HTTPException(status_code=403, detail="Sesión pertenece a otro source")
+    if not rec.get("user_key") or rec["user_key"] != user_key:
+        raise HTTPException(status_code=403, detail="Sesión pertenece a otro usuario")
     return rec
 
 
