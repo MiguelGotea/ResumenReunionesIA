@@ -1,38 +1,46 @@
 """
-config.py — Configuración centralizada desde variables de entorno
-Todos los módulos importan desde aquí, nunca leen .env directamente.
+config.py — Configuración centralizada V2 desde variables de entorno.
 """
 
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 
-# Cargar .env desde la raíz del proyecto
-load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
 
+# ── Directorios locales ──────────────────────────────────────
+AUDIO_DIR = Path(os.getenv("AUDIO_DIR", str(BASE_DIR / "audio")))
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
+MODELS_DIR = Path(os.getenv("MODELS_DIR", str(BASE_DIR / "models")))
+JOBS_DIR = Path(os.getenv("JOBS_DIR", str(BASE_DIR / "jobs")))
 
-def _require(key: str) -> str:
-    val = os.getenv(key)
-    if not val:
-        raise EnvironmentError(f"Variable de entorno requerida no definida: {key}")
-    return val
+for _d in (AUDIO_DIR, DATA_DIR, MODELS_DIR, JOBS_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
 
+DB_PATH = Path(os.getenv("DB_PATH", str(DATA_DIR / "murmullo.db")))
 
-# ── API Hostinger ──────────────────────────────────────────────
-# Token que identifica a este VPS ante api.batidospitaya.com
-REUNIONES_API_TOKEN    = _require('REUNIONES_API_TOKEN')
-REUNIONES_API_BASE_URL = os.getenv(
-    'REUNIONES_API_BASE_URL',
-    'https://api.batidospitaya.com/api/resumen_reuniones_ia'
-).rstrip('/')
+# ── URL pública del servicio ─────────────────────────────────
+BASE_PUBLIC_URL = os.getenv("BASE_PUBLIC_URL", "https://murmullo.gotealoayza.com").rstrip("/")
 
-# ── Token ERP ─────────────────────────────────────────────────
-# El VPS lo recibe en DELETE /api/audio/{id} para verificar que
-# la llamada viene realmente del ERP (aprobar.php)
-RESUMEN_TOKEN_ERP = _require('RESUMEN_TOKEN_ERP')
+# ── API Keys semilla por herramienta (sincronizadas al arranque) ──
+MURMULLO_KEY_ERP = os.getenv("MURMULLO_KEY_ERP", "").strip()
+MURMULLO_KEY_RELOJ = os.getenv("MURMULLO_KEY_RELOJ", "").strip()
 
-# ── Almacenamiento de audio ──────────────────────────────────
-AUDIO_DIR = os.getenv('AUDIO_DIR', '/opt/resumen-reuniones-ia/audio')
-os.makedirs(AUDIO_DIR, exist_ok=True)
+# ── Panel de Administración (/admin) ─────────────────────────
+ADMIN_PANEL_KEY = os.getenv("ADMIN_PANEL_KEY", "").strip()
 
-# ── Servidor ──────────────────────────────────────────────────
-PORT = int(os.getenv('PORT', '8888'))
+# ── Modelos ONNX para diarización local (sherpa-onnx) ────────
+_seg_default = MODELS_DIR / "sherpa-onnx-pyannote-segmentation-3-0" / "model.int8.onnx"
+if not _seg_default.exists():
+    _seg_alt = MODELS_DIR / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx"
+    if _seg_alt.exists():
+        _seg_default = _seg_alt
+
+SHERPA_SEGMENTATION_MODEL = Path(os.getenv("SHERPA_SEGMENTATION_MODEL", str(_seg_default)))
+SHERPA_EMBEDDING_MODEL = Path(
+    os.getenv("SHERPA_EMBEDDING_MODEL", str(MODELS_DIR / "nemo_en_titanet_small.onnx"))
+)
+
+# ── Servidor ─────────────────────────────────────────────────
+PORT = int(os.getenv("PORT", "8888"))

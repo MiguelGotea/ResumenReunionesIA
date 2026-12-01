@@ -1,410 +1,450 @@
 """
-main.py — FastAPI app: endpoints de la API interna + servicio de estáticos
+main.py — FastAPI app V2 (Murmullo: captación + cola secuencial + Groq/sherpa-onnx)
 
-Endpoints:
-    POST   /api/fragmento/{token}    Recibe chunk de audio
-    POST   /api/estado/{token}       Actualiza estado (grabando/pausada)
-    POST   /api/finalizar/{token}    Inicia concatenación + Gemini (background)
-    DELETE /api/audio/{reunion_id}   Borra audio físico (llamado desde ERP via API)
-    GET    /health                   Health check
+Endpoints de gestión de sesiones (X-Murmullo-Key):
+    POST   /api/sessions
+    GET    /api/sessions
+    GET    /api/sessions/{session_id}
+    GET    /api/sessions/{session_id}/result?format=json|md
+    DELETE /api/sessions/{session_id}/audio
 
-La página de grabación (index.html, grabacion.js, estilos.css) se sirve
-como archivos estáticos desde app/static/ vía FastAPI StaticFiles.
-FastAPI los sirve en la raíz (/), las rutas /api/* van al backend.
+Endpoints de captación (token público de sesión):
+    GET    /api/info/{token}
+    POST   /api/fragmento/{token}
+    POST   /api/estado/{token}
+    POST   /api/finalizar/{token}
+    POST   /api/reprocesar/{token}
+    GET    /api/audio_descarga/{token}
+    DELETE /api/audio/{session_id}
+
+Administración interna:
+    GET    /admin
+    /api/admin/*   (X-Admin-Key)
+
+Health y estáticos:
+    GET    /health
+    /              (StaticFiles app/static)
 """
 
-import asyncio
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import json
 from pathlib import Path
+from typing import Callable, Optional
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header, BackgroundTasks
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse, FileResponse
+from pydantic import BaseModel
 
-from . import api_client, audio as audio_module, gemini_client
-from . import config
-from .tokens import validar_token
+from . import admin_routes, audio as audio_module, auth, config, database, sessions
 from .logger import get_logger
 
-log = get_logger('main')
+log = get_logger("main")
 
-app = FastAPI(
-    title="Resumen de Reuniones IA",
-    description="API interna del VPS para grabación y resumen de reuniones con Gemini",
-    version="1.0.0",
-    docs_url=None,   # Deshabilitar Swagger en producción
-    redoc_url=None,
-)
+_SPANISH_STATE_MAP = {
+    "created": "creada",
+    "recording": "grabando",
+    "paused": "pausada",
+    "queued": "procesando",
+    "transcribing": "procesando",
+    "done": "completada",
+    "error": "procesando",
+}
 
-
-# ── Background: procesar audio y llamar a Gemini ──────────────
-
-async def _procesar_reunion_background(token: str, reunion_data: dict, audio_path: Path):
-    """
-    Tarea de fondo que se ejecuta después de presionar Finalizar:
-    1. Actualiza estado: finalizada → procesando
-    2. Concatena fragmentos con ffmpeg
-    3. Llama a Gemini Files API para generar el resumen
-    4. Guarda el resultado en la BD via API
-    """
-    reunion_id = reunion_data['reunion_id']
-
-    try:
-        # finalizada → procesando
-        log.info(f"[reunion {reunion_id}] Iniciando procesamiento...")
-        await asyncio.to_thread(api_client.actualizar_estado, token, 'procesando')
-
-        # Concatenar fragmentos
-        log.info(f"[reunion {reunion_id}] Concatenando fragmentos de audio...")
-        final_path = await asyncio.to_thread(audio_module.concatenate_fragments, reunion_id)
-
-        # Obtener key de Gemini
-        gemini_key_info = await asyncio.to_thread(api_client.get_gemini_key)
-
-        # Generar resumen con Gemini
-        log.info(f"[reunion {reunion_id}] Enviando audio a Gemini ({gemini_key_info['modelo']})...")
-        resultado = await asyncio.to_thread(
-            gemini_client.generate_summary,
-            final_path,
-            reunion_data,
-            gemini_key_info,
-        )
-
-        # Guardar resultado en BD
-        ruta_audio = str(final_path)
-        await asyncio.to_thread(api_client.guardar_resultado, token, resultado, ruta_audio)
-        log.info(f"[reunion {reunion_id}] ✅ Resumen guardado. Estado → completada")
-
-    except Exception as e:
-        log.error(f"[reunion {reunion_id}] ❌ Error en procesamiento: {e}")
-        # No cambiamos estado automáticamente — queda en 'procesando' para reintento manual
-        # en una futura versión se puede agregar un endpoint de reintento
+_TERMINAL_STATES = {"queued", "transcribing", "done", "error"}
 
 
-async def _reprocesar_reunion_background(token: str, reunion_data: dict):
-    """
-    Tarea de fondo para re-procesar una reunión que ya falló o se requiere extraer nuevamente.
-    """
-    reunion_id = reunion_data['reunion_id']
-
-    try:
-        # Estado a procesando
-        log.info(f"[reunion {reunion_id}] Iniciando RE-procesamiento IA...")
-        await asyncio.to_thread(api_client.actualizar_estado, token, 'procesando')
-
-        # Siempre forzar re-concatenar en reprocesamiento para asegurar conversión a MP3
-        log.info(f"[reunion {reunion_id}] Re-concatenando fragmentos y convirtiendo a MP3...")
-        try:
-            final_path = await asyncio.to_thread(audio_module.concatenate_fragments, reunion_id)
-        except Exception as e:
-            log.warning(f"[reunion {reunion_id}] Error al re-concatenar (¿sin chunks?): {e}")
-            final_path = audio_module.get_audio_path(reunion_id)
-            if not final_path:
-                raise RuntimeError("No hay final.mp3, final.webm ni fragmentos para procesar.")
-
-        # Obtener key de Gemini
-        gemini_key_info = await asyncio.to_thread(api_client.get_gemini_key)
-
-        # Generar resumen con Gemini
-        log.info(f"[reunion {reunion_id}] Enviando audio a Gemini ({gemini_key_info['modelo']}) para RE-procesar...")
-        resultado = await asyncio.to_thread(
-            gemini_client.generate_summary,
-            final_path,
-            reunion_data,
-            gemini_key_info,
-        )
-
-        # Guardar resultado en BD
-        ruta_audio = str(final_path)
-        await asyncio.to_thread(api_client.guardar_resultado, token, resultado, ruta_audio)
-        log.info(f"[reunion {reunion_id}] ✅ RE-procesamiento guardado. Estado → completada")
-
-    except Exception as e:
-        log.error(f"[reunion {reunion_id}] ❌ Error en RE-procesamiento: {e}")
+class CreateSessionBody(BaseModel):
+    user_key: Optional[str] = None
+    titulo: Optional[str] = None
+    descripcion: Optional[str] = None
 
 
-async def _transcribir_reunion_background(token: str, reunion_data: dict):
-    """
-    Tarea de fondo para generar SOLO la transcripción de una reunión.
-    """
-    reunion_id = reunion_data['reunion_id']
-
-    try:
-        log.info(f"[reunion {reunion_id}] Iniciando TRANSCRIPCIÓN de audio...")
-        final_path = audio_module.get_audio_path(reunion_id)
-        if not final_path:
-            log.warning(f"[reunion {reunion_id}] final.webm no existe. Intentando re-concatenar fragmentos...")
-            final_path = await asyncio.to_thread(audio_module.concatenate_fragments, reunion_id)
-
-        gemini_key_info = await asyncio.to_thread(api_client.get_gemini_key)
-
-        texto_transcripcion = await asyncio.to_thread(
-            gemini_client.generate_transcription,
-            final_path,
-            gemini_key_info,
-        )
-
-        await asyncio.to_thread(api_client.guardar_transcripcion, token, texto_transcripcion)
-        log.info(f"[reunion {reunion_id}] ✅ Transcripción guardada.")
-
-    except Exception as e:
-        log.error(f"[reunion {reunion_id}] ❌ Error en transcripción: {e}")
+class UpdateEstadoBody(BaseModel):
+    estado: str
 
 
-# ── Endpoints API ─────────────────────────────────────────────
-
-@app.get("/api/info/{token}")
-async def info_reunion(token: str):
-    """
-    Retorna los datos de la reunión (título, descripción, estado, fragment_count)
-    sin ningún side effect. Usado por la página de grabación al cargar.
-    """
-    reunion_data   = validar_token(token)
-    fragment_count = audio_module.get_fragment_count(reunion_data['reunion_id'])
-
-    return JSONResponse({
-        "success":        True,
-        "reunion_id":     reunion_data['reunion_id'],
-        "titulo":         reunion_data.get('titulo', ''),
-        "descripcion":    reunion_data.get('descripcion', ''),
-        "estado":         reunion_data.get('estado', 'creada'),
-        "fragment_count": fragment_count,
-    })
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-@app.post("/api/fragmento/{token}")
-async def recibir_fragmento(
-    token:        str,
-    chunk_number: int        = Form(...),
-    file:         UploadFile = File(...),
-):
-    """Recibe y guarda un fragmento de audio de 60 segundos."""
-    reunion_data = validar_token(token)
-    reunion_id   = reunion_data['reunion_id']
-    estado       = reunion_data['estado']
+def create_app(
+    *,
+    db_path: Optional[Path] = None,
+    audio_dir: Optional[Path] = None,
+    jobs_dir: Optional[Path] = None,
+    segmentation_model: Optional[Path] = None,
+    embedding_model: Optional[Path] = None,
+    base_public_url: Optional[str] = None,
+    admin_panel_key: Optional[str] = None,
+    seed_api_keys: Optional[list[dict]] = None,
+    queue_processor: Optional[Callable] = None,
+) -> FastAPI:
+    """Factory de aplicación FastAPI para producción y pruebas aisladas."""
+    resolved_db = db_path or config.DB_PATH
+    resolved_audio = audio_dir or config.AUDIO_DIR
+    resolved_jobs = jobs_dir or config.JOBS_DIR
+    resolved_seg = segmentation_model or config.SHERPA_SEGMENTATION_MODEL
+    resolved_emb = embedding_model or config.SHERPA_EMBEDDING_MODEL
+    resolved_url = (base_public_url or config.BASE_PUBLIC_URL).rstrip("/")
+    resolved_admin_key = admin_panel_key if admin_panel_key is not None else config.ADMIN_PANEL_KEY
 
-    # No aceptar fragmentos si ya se finalizó
-    if estado in ('finalizada', 'procesando', 'completada', 'cerrada'):
-        raise HTTPException(
-            status_code=409,
-            detail=f"No se puede agregar fragmentos: la reunión está en estado '{estado}'"
-        )
+    if seed_api_keys is None:
+        seeds = []
+        if config.MURMULLO_KEY_ERP:
+            seeds.append({
+                "id": "erp_pitaya",
+                "api_key": config.MURMULLO_KEY_ERP,
+                "source": "ERP_PITAYA",
+                "description": "ERP Batidos Pitaya",
+            })
+        if config.MURMULLO_KEY_RELOJ:
+            seeds.append({
+                "id": "reloj_pitaya",
+                "api_key": config.MURMULLO_KEY_RELOJ,
+                "source": "RELOJ_PITAYA",
+                "description": "App Wear OS Reloj Pitaya",
+            })
+    else:
+        seeds = seed_api_keys
 
-    data      = await file.read()
-    mime_type = file.content_type or 'audio/webm'
-
-    path = audio_module.save_fragment(reunion_id, chunk_number, data, mime_type)
-
-    # Si es el primer fragmento y la reunión aún está en 'creada' o 'pausada', actualizar estado
-    if estado in ('creada', 'pausada'):
-        try:
-            api_client.actualizar_estado(token, 'grabando')
-        except Exception as e:
-            log.warning(f"[reunion {reunion_id}] No se pudo actualizar estado a 'grabando': {e}")
-
-    fragment_count = audio_module.get_fragment_count(reunion_id)
-
-    return JSONResponse({
-        "success":      True,
-        "chunk_saved":  chunk_number,
-        "total_chunks": fragment_count,
-        "size_bytes":   len(data),
-    })
-
-
-@app.post("/api/estado/{token}")
-async def actualizar_estado(token: str, body: dict):
-    """Actualiza el estado de la reunión (pausada ↔ grabando)."""
-    reunion_data = validar_token(token)
-    nuevo_estado = body.get('estado', '')
-
-    if nuevo_estado not in ('grabando', 'pausada'):
-        raise HTTPException(
-            status_code=422,
-            detail=f"Estado inválido: '{nuevo_estado}'. Solo se acepta 'grabando' o 'pausada'."
-        )
-
-    # Idempotente: si ya está en ese estado, retornar éxito sin llamar a la API
-    if reunion_data.get('estado') == nuevo_estado:
-        return JSONResponse({"success": True, "estado": nuevo_estado,
-                             "reunion_id": reunion_data['reunion_id'], "idempotent": True})
-
-    try:
-        api_client.actualizar_estado(token, nuevo_estado)
-        return JSONResponse({"success": True, "estado": nuevo_estado, "reunion_id": reunion_data['reunion_id']})
-    except RuntimeError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-
-
-@app.post("/api/finalizar/{token}")
-async def finalizar_reunion(token: str, background_tasks: BackgroundTasks):
-    """
-    Marca la reunión como finalizada e inicia el procesamiento de Gemini
-    en background. Retorna inmediatamente — el cliente NO espera el resumen.
-    """
-    reunion_data = validar_token(token)
-    reunion_id   = reunion_data['reunion_id']
-    estado       = reunion_data['estado']
-
-    if estado not in ('creada', 'grabando', 'pausada'):
-        raise HTTPException(
-            status_code=409,
-            detail=f"No se puede finalizar: la reunión está en estado '{estado}'"
-        )
-
-    # Actualizar estado: grabando/pausada → finalizada
-    try:
-        api_client.actualizar_estado(token, 'finalizada')
-    except RuntimeError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-
-    # Lanzar procesamiento en background
-    background_tasks.add_task(
-        _procesar_reunion_background,
-        token,
-        reunion_data,
-        None,  # audio_path se calcula dentro del background task
+    session_queue = sessions.SessionQueue(
+        db_path=resolved_db,
+        jobs_root=resolved_jobs,
+        segmentation_model=resolved_seg,
+        embedding_model=resolved_emb,
+        processor=queue_processor,
     )
 
-    log.info(f"[reunion {reunion_id}] Finalizada. Procesamiento iniciado en background.")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        resolved_audio.mkdir(parents=True, exist_ok=True)
+        resolved_jobs.mkdir(parents=True, exist_ok=True)
+        await database.init_db(resolved_db, seed_api_keys=seeds)
+        await session_queue.start()
+        yield
+        await session_queue.stop()
 
-    return JSONResponse({
-        "success": True,
-        "message": "Grabación finalizada. El resumen se está procesando y estará disponible en el ERP en breve.",
-        "reunion_id": reunion_id,
-    })
-
-
-@app.post("/api/reprocesar/{token}")
-async def reprocesar_reunion(
-    token: str,
-    background_tasks: BackgroundTasks,
-    x_resumen_token: str = Header(None, alias="X-Resumen-Token"),
-):
-    """
-    Fuerza el reprocesamiento del audio con Gemini.
-    Llamado desde el ERP.
-    """
-    if not x_resumen_token or x_resumen_token != config.RESUMEN_TOKEN_ERP:
-        raise HTTPException(status_code=401, detail="Token no autorizado")
-
-    reunion_data = validar_token(token)
-    reunion_id   = reunion_data['reunion_id']
-    estado       = reunion_data['estado']
-
-    if estado == 'cerrada' or reunion_data.get('audio_borrado') == 1:
-        raise HTTPException(
-            status_code=409,
-            detail="No se puede reprocesar: la reunión está cerrada o el audio ya fue borrado."
-        )
-
-    # Lanzar reprocesamiento en background
-    background_tasks.add_task(
-        _reprocesar_reunion_background,
-        token,
-        reunion_data,
+    application = FastAPI(
+        title="Murmullo — Resumen de Reuniones",
+        description="Servicio autónomo de captación y transcripción de audio (V2)",
+        version="2.0.0",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
     )
 
-    log.info(f"[reunion {reunion_id}] Reprocesamiento forzado iniciado en background.")
+    require_api_key = auth.make_api_key_dependency(lambda: resolved_db)
+    static_dir = Path(__file__).parent / "static"
 
-    return JSONResponse({
-        "success": True,
-        "message": "Reprocesamiento IA iniciado.",
-        "reunion_id": reunion_id,
-    })
-
-
-@app.post("/api/transcribir/{token}")
-async def transcribir_reunion(
-    token: str,
-    background_tasks: BackgroundTasks,
-    x_resumen_token: str = Header(None, alias="X-Resumen-Token"),
-):
-    """
-    Inicia el proceso para generar solo la transcripción de la reunión.
-    """
-    if not x_resumen_token or x_resumen_token != config.RESUMEN_TOKEN_ERP:
-        raise HTTPException(status_code=401, detail="Token no autorizado")
-
-    reunion_data = validar_token(token)
-    reunion_id   = reunion_data['reunion_id']
-    estado       = reunion_data['estado']
-
-    if reunion_data.get('audio_borrado') == 1:
-        raise HTTPException(
-            status_code=409,
-            detail="No se puede transcribir: el audio ya fue borrado."
+    application.include_router(
+        admin_routes.build_admin_router(
+            get_db_path=lambda: resolved_db,
+            get_admin_key=lambda: resolved_admin_key,
+            static_dir=static_dir,
         )
-
-    # Lanzar transcripción en background
-    background_tasks.add_task(
-        _transcribir_reunion_background,
-        token,
-        reunion_data,
     )
 
-    log.info(f"[reunion {reunion_id}] Transcripción iniciada en background.")
+    # ── Gestión de sesiones (multi-cliente con X-Murmullo-Key) ────────────────
 
-    return JSONResponse({
-        "success": True,
-        "message": "Generación de transcripción iniciada.",
-        "reunion_id": reunion_id,
-    })
-
-
-@app.delete("/api/audio/{reunion_id}")
-async def borrar_audio(
-    reunion_id: int,
-    x_resumen_token: str = Header(None, alias="X-Resumen-Token"),
-):
-    """
-    Borra el archivo físico de audio de una reunión.
-    Llamado desde api.batidospitaya.com/api/resumen_reuniones_ia/aprobar.php
-    con el token ERP para verificar la autenticidad.
-    """
-    # Verificar que el token es el conocido del ERP
-    if not x_resumen_token or x_resumen_token != config.RESUMEN_TOKEN_ERP:
-        raise HTTPException(status_code=401, detail="Token no autorizado")
-
-    borrado = audio_module.delete_audio(reunion_id)
-
-    return JSONResponse({
-        "success":   True,
-        "borrado":   borrado,
-        "reunion_id": reunion_id,
-        "mensaje":   "Audio eliminado" if borrado else "La carpeta de audio no existía (ya fue eliminada)",
-    })
-
-
-@app.get("/api/audio_descarga/{token}")
-async def descargar_audio(token: str):
-    """
-    Exporta el audio de final.webm para que se pueda escuchar/descargar
-    por el usuario desde el ERP.
-    """
-    reunion_data = validar_token(token)
-    reunion_id   = reunion_data['reunion_id']
-    
-    audio_path = audio_module.get_audio_path(reunion_id)
-    if not audio_path:
-        raise HTTPException(
-            status_code=404, 
-            detail="Audio no encontrado o ya fue borrado."
+    @application.post("/api/sessions")
+    async def crear_sesion(
+        body: CreateSessionBody,
+        x_murmullo_user: Optional[str] = Header(None, alias="X-Murmullo-User"),
+        api_rec: dict = Depends(require_api_key),
+    ):
+        raw_user_key = body.user_key or x_murmullo_user
+        valid_uk = await auth.validate_optional_user_key(resolved_db, raw_user_key)
+        created = await sessions.create_session(
+            resolved_db,
+            resolved_audio,
+            resolved_url,
+            api_key_record=api_rec,
+            user_key=valid_uk,
+            titulo=body.titulo,
+            descripcion=body.descripcion,
         )
-        
-    media_type = "audio/mpeg" if audio_path.suffix == ".mp3" else "audio/webm"
-    return FileResponse(
-        audio_path, 
-        media_type=media_type, 
-        filename=f"reunion_{reunion_id}{audio_path.suffix}"
-    )
+        return JSONResponse(created)
 
-@app.get("/health")
-async def health():
-    """Health check para nginx y monitoreo."""
-    return JSONResponse({"status": "ok", "service": "resumen-reuniones-ia"})
+    @application.get("/api/sessions")
+    async def listar_sesiones(
+        status: Optional[str] = Query(None),
+        user_key: Optional[str] = Query(None),
+        since: Optional[str] = Query(None),
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+        api_rec: dict = Depends(require_api_key),
+    ):
+        rows, total = await database.list_sessions(
+            resolved_db,
+            source=api_rec["source"],
+            user_key=user_key,
+            status=status,
+            since=since,
+            limit=limit,
+            offset=offset,
+        )
+        return JSONResponse({
+            "sessions": [sessions.format_session_summary(r) for r in rows],
+            "total": total,
+        })
+
+    @application.get("/api/sessions/{session_id}")
+    async def detalle_sesion(
+        session_id: str,
+        api_rec: dict = Depends(require_api_key),
+    ):
+        rec = await sessions.require_session_for_client(resolved_db, session_id, api_rec["source"])
+        data = sessions.format_session_summary(rec)
+        if rec["status"] == "done":
+            data["result_urls"] = {
+                "json": f"/api/sessions/{session_id}/result?format=json",
+                "md": f"/api/sessions/{session_id}/result?format=md",
+            }
+        return JSONResponse(data)
+
+    @application.get("/api/sessions/{session_id}/result")
+    async def resultado_sesion(
+        session_id: str,
+        format: Optional[str] = Query(None, pattern="^(json|md)$"),
+        api_rec: dict = Depends(require_api_key),
+    ):
+        rec = await sessions.require_session_for_client(resolved_db, session_id, api_rec["source"])
+        if rec["status"] != "done":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Resultado aún no disponible (status={rec['status']})",
+            )
+
+        json_path = Path(rec["result_json"]) if rec.get("result_json") else None
+        md_path = Path(rec["result_md"]) if rec.get("result_md") else None
+        if not json_path or not json_path.exists() or not md_path or not md_path.exists():
+            raise HTTPException(status_code=404, detail="Archivos de resultado no encontrados en disco")
+
+        await database.update_session_fields(
+            resolved_db,
+            session_id,
+            client_retrieved=1,
+            client_retrieved_at=_utc_now_iso(),
+        )
+
+        if format == "json":
+            return FileResponse(
+                json_path,
+                media_type="application/json",
+                filename=f"murmullo_{session_id}.json",
+            )
+        if format == "md":
+            return FileResponse(
+                md_path,
+                media_type="text/markdown; charset=utf-8",
+                filename=f"murmullo_{session_id}.md",
+            )
+
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        trans = payload.get("transcription", {})
+        segs = trans.get("segments", [])
+        words_count = sum(len(s.get("words", [])) for s in segs)
+
+        return JSONResponse({
+            "session_id": session_id,
+            "status": rec["status"],
+            "titulo": rec["titulo"],
+            "source": rec["source"],
+            "user_key": rec["user_key"],
+            "result": {
+                "json_url": f"/api/sessions/{session_id}/result?format=json",
+                "md_url": f"/api/sessions/{session_id}/result?format=md",
+                "summary": {
+                    "duration_s": trans.get("duration_s", rec["duration_s"]),
+                    "speakers_count": len(trans.get("speakers", [])),
+                    "words_count": words_count,
+                    "blocks_count": len(trans.get("blocks_10min", [])),
+                },
+            },
+        })
+
+    @application.delete("/api/sessions/{session_id}/audio")
+    async def borrar_audio_sesion(
+        session_id: str,
+        api_rec: dict = Depends(require_api_key),
+    ):
+        await sessions.require_session_for_client(resolved_db, session_id, api_rec["source"])
+        borrado = audio_module.delete_audio(session_id, audio_root=resolved_audio)
+        await database.update_session_fields(resolved_db, session_id, audio_deleted=1)
+        return JSONResponse({
+            "success": True,
+            "borrado": borrado,
+            "session_id": session_id,
+            "mensaje": "Audio eliminado" if borrado else "La carpeta de audio ya no existía",
+        })
+
+    # ── Endpoints de captación (token público de sesión) ──────────────────────
+
+    @application.get("/api/info/{token}")
+    async def info_sesion(token: str):
+        rec = await sessions.require_session_by_token(resolved_db, token)
+        fragment_count = audio_module.get_fragment_count(rec["id"], audio_root=resolved_audio)
+        return JSONResponse({
+            "success": True,
+            "session_id": rec["id"],
+            "reunion_id": rec["id"],
+            "titulo": rec.get("titulo") or "Reunión",
+            "descripcion": rec.get("descripcion") or "",
+            "estado": _SPANISH_STATE_MAP.get(rec["status"], rec["status"]),
+            "status": rec["status"],
+            "fragment_count": fragment_count,
+        })
+
+    @application.post("/api/fragmento/{token}")
+    async def recibir_fragmento(
+        token: str,
+        chunk_number: int = Form(...),
+        file: UploadFile = File(...),
+    ):
+        rec = await sessions.require_session_by_token(resolved_db, token)
+        if rec["status"] in _TERMINAL_STATES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"No se puede agregar fragmentos: la sesión está en estado '{rec['status']}'",
+            )
+
+        data = await file.read()
+        mime_type = file.content_type or "audio/webm"
+        audio_module.save_fragment(rec["id"], chunk_number, data, mime_type, audio_root=resolved_audio)
+
+        if rec["status"] in ("created", "paused"):
+            await sessions.set_recording_state(resolved_db, rec, "grabando")
+
+        fragment_count = audio_module.get_fragment_count(rec["id"], audio_root=resolved_audio)
+        return JSONResponse({
+            "success": True,
+            "chunk_saved": chunk_number,
+            "total_chunks": fragment_count,
+            "size_bytes": len(data),
+        })
+
+    @application.post("/api/estado/{token}")
+    async def actualizar_estado(token: str, body: UpdateEstadoBody):
+        rec = await sessions.require_session_by_token(resolved_db, token)
+        nuevo = body.estado
+        if nuevo not in ("grabando", "pausada"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Estado inválido: '{nuevo}'. Solo se acepta 'grabando' o 'pausada'.",
+            )
+        if rec["status"] in _TERMINAL_STATES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"La sesión ya finalizó (status='{rec['status']}')",
+            )
+
+        target_internal = "recording" if nuevo == "grabando" else "paused"
+        if rec["status"] == target_internal:
+            return JSONResponse({
+                "success": True,
+                "estado": nuevo,
+                "session_id": rec["id"],
+                "reunion_id": rec["id"],
+                "idempotent": True,
+            })
+
+        await sessions.set_recording_state(resolved_db, rec, nuevo)
+        return JSONResponse({
+            "success": True,
+            "estado": nuevo,
+            "session_id": rec["id"],
+            "reunion_id": rec["id"],
+        })
+
+    @application.post("/api/finalizar/{token}")
+    async def finalizar_sesion(token: str):
+        rec = await sessions.require_session_by_token(resolved_db, token)
+        if rec["status"] not in ("created", "recording", "paused"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"No se puede finalizar: la sesión está en estado '{rec['status']}'",
+            )
+
+        qsize = await session_queue.enqueue(rec["id"])
+        return JSONResponse({
+            "success": True,
+            "message": "Grabación finalizada y encolada para transcripción.",
+            "session_id": rec["id"],
+            "reunion_id": rec["id"],
+            "queue_position": qsize,
+        })
+
+    @application.post("/api/reprocesar/{token}")
+    async def reprocesar_sesion(
+        token: str,
+        api_rec: dict = Depends(require_api_key),
+    ):
+        rec = await sessions.require_session_by_token(resolved_db, token)
+        if rec["source"] != api_rec["source"]:
+            raise HTTPException(status_code=403, detail="Sesión pertenece a otro source")
+        if rec.get("audio_deleted"):
+            raise HTTPException(status_code=409, detail="No se puede reprocesar: el audio fue borrado")
+
+        qsize = await session_queue.enqueue(rec["id"])
+        return JSONResponse({
+            "success": True,
+            "message": "Reprocesamiento encolado.",
+            "session_id": rec["id"],
+            "queue_position": qsize,
+        })
+
+    @application.get("/api/audio_descarga/{token}")
+    async def descargar_audio(token: str):
+        rec = await sessions.require_session_by_token(resolved_db, token)
+        audio_path = audio_module.get_audio_path(rec["id"], audio_root=resolved_audio)
+        if not audio_path:
+            raise HTTPException(status_code=404, detail="Audio no encontrado o ya fue borrado.")
+
+        ext_mime = {
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".flac": "audio/flac",
+            ".webm": "audio/webm",
+            ".m4a": "audio/mp4",
+            ".mp4": "audio/mp4",
+            ".ogg": "audio/ogg",
+        }
+        return FileResponse(
+            audio_path,
+            media_type=ext_mime.get(audio_path.suffix.lower(), "application/octet-stream"),
+            filename=f"sesion_{rec['id']}{audio_path.suffix}",
+        )
+
+    @application.delete("/api/audio/{session_id}")
+    async def borrar_audio_legacy(
+        session_id: str,
+        api_rec: dict = Depends(require_api_key),
+    ):
+        await sessions.require_session_for_client(resolved_db, session_id, api_rec["source"])
+        borrado = audio_module.delete_audio(session_id, audio_root=resolved_audio)
+        await database.update_session_fields(resolved_db, session_id, audio_deleted=1)
+        return JSONResponse({
+            "success": True,
+            "borrado": borrado,
+            "session_id": session_id,
+        })
+
+    @application.get("/health")
+    async def health():
+        return JSONResponse({
+            "status": "ok",
+            "service": "resumen-reuniones-ia",
+            "version": "2.0.0",
+            "queue_size": session_queue.qsize(),
+        })
+
+    # Montar estáticos al final para no colisionar con rutas /api/*, /admin y /health
+    application.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
+    return application
 
 
-# ── Archivos estáticos (página de grabación) ──────────────────
-# IMPORTANTE: montar DESPUÉS de los endpoints API para no colisionar
-static_dir = Path(__file__).parent / "static"
-app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
+app = create_app()
