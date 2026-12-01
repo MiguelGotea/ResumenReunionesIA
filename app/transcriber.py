@@ -16,17 +16,16 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import gc
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import threading
 from typing import Callable, Optional
-import wave
 
 from groq import Groq
-import numpy as np
 import sherpa_onnx
 
 from .logger import get_logger
@@ -383,56 +382,6 @@ def transcribe_chunks_parallel(
     return all_words, all_segments, tokens_used
 
 
-def _read_wav_float32(wav_path: Path) -> tuple[np.ndarray, int]:
-    """Lee un WAV PCM 16-bit mono a un array float32 normalizado [-1.0, 1.0]."""
-    with wave.open(str(wav_path), "rb") as wf:
-        channels = wf.getnchannels()
-        sample_width = wf.getsampwidth()
-        sample_rate = wf.getframerate()
-        n_frames = wf.getnframes()
-        raw = wf.readframes(n_frames)
-
-    if sample_width != 2:
-        raise ValueError(f"Se esperaba PCM 16-bit (sampwidth=2), recibido {sample_width}")
-
-    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    if channels > 1:
-        samples = samples.reshape(-1, channels)[:, 0]
-    return samples, sample_rate
-
-
-def _build_diarizer(
-    segmentation_model: Path,
-    embedding_model: Path,
-    num_clusters: int,
-    threshold: float,
-    num_threads: int,
-) -> sherpa_onnx.OfflineSpeakerDiarization:
-    config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
-        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
-            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
-                model=str(segmentation_model)
-            ),
-            num_threads=num_threads,
-            debug=False,
-            provider="cpu",
-        ),
-        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-            model=str(embedding_model),
-            num_threads=num_threads,
-            debug=False,
-            provider="cpu",
-        ),
-        clustering=sherpa_onnx.FastClusteringConfig(
-            num_clusters=num_clusters,
-            threshold=threshold,
-        ),
-        min_duration_on=0.6,
-        min_duration_off=0.5,
-    )
-    return sherpa_onnx.OfflineSpeakerDiarization(config)
-
-
 def diarize_wav(
     wav_path: Path,
     segmentation_model: Path,
@@ -442,57 +391,65 @@ def diarize_wav(
     max_speakers: int = DEFAULT_MAX_SPEAKERS,
     num_threads: int = 1,
 ) -> list[dict]:
-    """Ejecuta diarización offline con sherpa-onnx sobre WAV 16 kHz mono."""
+    """
+    Ejecuta diarización offline con sherpa-onnx sobre WAV 16 kHz mono.
+    Usa un subproceso con `nice -n 10` cuando está disponible en Linux para no
+    bloquear ni competir por CPU/GIL contra el servidor FastAPI.
+    """
     if not segmentation_model.exists():
         raise FileNotFoundError(f"Modelo de segmentación no encontrado: {segmentation_model}")
     if not embedding_model.exists():
         raise FileNotFoundError(f"Modelo de embeddings no encontrado: {embedding_model}")
 
-    samples, sample_rate = _read_wav_float32(wav_path)
+    dur_s = probe_duration_s(wav_path)
+    log.info(
+        f"Ejecutando diarización sherpa-onnx en subproceso ({dur_s:.1f}s, "
+        f"num_clusters={num_clusters}, threshold={threshold})..."
+    )
 
-    diarizer = None
+    out_json = wav_path.with_suffix(".diar.json")
+    cmd = [
+        sys.executable, "-m", "app.diarize_worker",
+        "--wav", str(wav_path),
+        "--seg-model", str(segmentation_model),
+        "--emb-model", str(embedding_model),
+        "--out", str(out_json),
+        "--num-clusters", str(num_clusters),
+        "--threshold", str(threshold),
+        "--max-speakers", str(max_speakers),
+        "--num-threads", str(num_threads),
+    ]
+    if shutil.which("nice"):
+        cmd = ["nice", "-n", "10", *cmd]
+
+    project_root = Path(__file__).resolve().parent.parent
+    sub_env = os.environ.copy()
+    sub_env.update({
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+    })
     try:
-        diarizer = _build_diarizer(segmentation_model, embedding_model, num_clusters, threshold, num_threads)
-        if sample_rate != diarizer.sample_rate:
-            raise ValueError(
-                f"Sample rate inválido {sample_rate} Hz (sherpa-onnx espera {diarizer.sample_rate} Hz)"
-            )
-
-        log.info(
-            f"Ejecutando diarización sherpa-onnx ({len(samples) / sample_rate:.1f}s, "
-            f"num_clusters={num_clusters}, threshold={threshold})..."
+        proc = subprocess.run(
+            cmd,
+            cwd=str(project_root),
+            env=sub_env,
+            capture_output=True,
+            text=True,
         )
-        result = diarizer.process(samples)
-
-        # Red de seguridad si en modo automático sobre-segmenta por encima de max_speakers
-        if num_clusters <= 0 and max_speakers > 0 and result.num_speakers > max_speakers:
-            log.warning(
-                f"Detectados {result.num_speakers} hablantes (> max_speakers={max_speakers}); "
-                f"reagrupando con num_clusters={max_speakers}..."
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"diarize_worker falló (exit={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
             )
-            del diarizer
-            gc.collect()
-            diarizer = _build_diarizer(segmentation_model, embedding_model, max_speakers, threshold, num_threads)
-            result = diarizer.process(samples)
-
-        sorted_segs = result.sort_by_start_time()
-        diar_out = [
-            {
-                "start": round(float(seg.start), 3),
-                "end": round(float(seg.end), 3),
-                "speaker": f"SPEAKER_{int(seg.speaker):02d}",
-            }
-            for seg in sorted_segs
-        ]
+        payload = json.loads(out_json.read_text(encoding="utf-8"))
+        diar_out = payload["segments"]
+        num_speakers = payload["num_speakers"]
         log.info(
-            f"Diarización completada: {result.num_speakers} hablantes, {len(diar_out)} intervalos"
+            f"Diarización completada: {num_speakers} hablantes, {len(diar_out)} intervalos"
         )
         return diar_out
     finally:
-        del samples
-        if diarizer is not None:
-            del diarizer
-        gc.collect()
+        out_json.unlink(missing_ok=True)
 
 
 def _pick_speaker_for_span(start: float, end: float, diar_segments: list[dict]) -> str:

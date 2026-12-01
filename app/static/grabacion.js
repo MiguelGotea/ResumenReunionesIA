@@ -26,6 +26,7 @@ let chunkCounter   = 0;
 let timerInterval  = null;
 let elapsedSeconds = 0;
 let finalizando    = false;
+const pendingUploads = new Set();
 
 // ── Único punto de inicialización ─────────────────────────────
 window.addEventListener('load', async () => {
@@ -127,13 +128,16 @@ async function accionEmpezar() {
     const opts = mimeType ? { mimeType } : {};
     mediaRecorder = new MediaRecorder(stream, opts);
 
-    mediaRecorder.addEventListener('dataavailable', async (e) => {
+    mediaRecorder.addEventListener('dataavailable', (e) => {
         if (e.data && e.data.size > 100) {   // ignorar chunks vacíos (< 100 bytes)
             const n = ++chunkCounter;
             actualizarChunksInfo();
             log(`📤 Enviando fragmento #${n} (${(e.data.size / 1024).toFixed(0)} KB)…`);
-            const ok = await enviarChunkConReintentos(e.data, n, mimeType);
-            if (ok) log(`✅ Fragmento #${n} guardado`, 'ok');
+            const uploadPromise = enviarChunkConReintentos(e.data, n, mimeType).then((ok) => {
+                if (ok) log(`✅ Fragmento #${n} guardado`, 'ok');
+            });
+            pendingUploads.add(uploadPromise);
+            uploadPromise.finally(() => pendingUploads.delete(uploadPromise));
         }
     });
 
@@ -224,6 +228,12 @@ async function completarFinalizacion() {
     // Detener tracks del micrófono
     if (stream) {
         stream.getTracks().forEach(t => t.stop());
+    }
+
+    // Esperar a que termine de subir el último fragmento antes de finalizar
+    if (pendingUploads.size > 0) {
+        log('⏳ Esperando que termine de subir el último fragmento…');
+        await Promise.allSettled([...pendingUploads]);
     }
 
     try {
