@@ -68,6 +68,9 @@ jobs:
           --exclude='*.pyc' \
           --exclude='.env' \
           --exclude='audio/' \
+          --exclude='data/' \
+          --exclude='jobs/' \
+          --exclude='models/' \
           -e "ssh -o StrictHostKeyChecking=no" \
           ./ \
           ${{ secrets.DO_USER }}@${{ secrets.DO_HOST }}:${{ secrets.DO_PATH }}/

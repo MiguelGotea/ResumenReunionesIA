@@ -3,3 +3,7 @@ uvicorn[standard]
 python-dotenv
 requests
 python-multipart
+aiosqlite
+groq
+sherpa-onnx
+numpy
