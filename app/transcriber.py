@@ -587,6 +587,19 @@ def build_outputs(
     full_lines = [f"[{_format_hms(s['start'])}] {s['speaker']}: {s['text']}" for s in merged_segments]
     full_text = "\n".join(full_lines)
 
+    def _to_md_turns(lines: list[str]) -> str:
+        formatted: list[str] = []
+        for ln in lines:
+            # Formato Markdown con negrita y doble salto para que cada turno sea un párrafo/línea aparte
+            if ln.startswith("[") and "] " in ln and ": " in ln:
+                head, body = ln.split(": ", 1)
+                formatted.append(f"**{head}:** {body}")
+            else:
+                formatted.append(ln)
+        return "\n\n".join(formatted)
+
+    md_full_text = _to_md_turns(full_lines)
+
     fecha_iso = session_meta.get("created_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     titulo = session_meta.get("titulo") or session_meta.get("session_id") or "Reunión"
 
@@ -626,7 +639,7 @@ def build_outputs(
         "",
         "---",
         "",
-        full_text if full_text else "_[Sin contenido de voz detectado]_",
+        md_full_text if md_full_text else "_[Sin contenido de voz detectado]_",
     ]
 
     if blocks_10min:
@@ -635,7 +648,7 @@ def build_outputs(
             b_meta = blocks_map[b_idx]
             spk_str = ", ".join(block["speakers_active"])
             md_parts.append(f"## Bloque {block['block']} — {b_meta['range_short']} ({spk_str})")
-            md_parts.append(block["text"])
+            md_parts.append(_to_md_turns(b_meta["lines"]))
             md_parts.append("")
 
     return result_json, "\n".join(md_parts).strip() + "\n"
