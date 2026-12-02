@@ -16,19 +16,48 @@ import numpy as np
 import sherpa_onnx
 
 
+def _set_high_oom_score() -> None:
+    """
+    Aumenta `oom_score_adj` de este subproceso para que, si la RAM del VPS llega
+    al límite, el kernel termine solo el worker y nunca el servicio principal.
+    """
+    try:
+        Path("/proc/self/oom_score_adj").write_text("500", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _read_wav_float32(wav_path: Path) -> tuple[np.ndarray, int]:
+    """Lee un WAV PCM 16-bit en bloques pequeños hacia un único arreglo float32."""
     with wave.open(str(wav_path), "rb") as wf:
         channels = wf.getnchannels()
         sample_width = wf.getsampwidth()
         sample_rate = wf.getframerate()
-        raw = wf.readframes(wf.getnframes())
+        nframes = wf.getnframes()
 
-    if sample_width != 2:
-        raise ValueError(f"Se esperaba PCM 16-bit (sampwidth=2), recibido {sample_width}")
+        if sample_width != 2:
+            raise ValueError(f"Se esperaba PCM 16-bit (sampwidth=2), recibido {sample_width}")
 
-    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    if channels > 1:
-        samples = samples.reshape(-1, channels)[:, 0]
+        samples = np.empty(nframes, dtype=np.float32)
+        chunk_frames = max(16000, min(nframes, sample_rate * 10))
+        scale = np.float32(1.0 / 32768.0)
+        offset = 0
+
+        while offset < nframes:
+            raw = wf.readframes(chunk_frames)
+            if not raw:
+                break
+            arr = np.frombuffer(raw, dtype=np.int16)
+            if channels > 1:
+                arr = arr.reshape(-1, channels)[:, 0]
+            count = len(arr)
+            target = samples[offset:offset + count]
+            np.copyto(target, arr, casting="unsafe")
+            target *= scale
+            offset += count
+
+    if offset < nframes:
+        samples = samples[:offset]
     return samples, sample_rate
 
 
@@ -78,6 +107,7 @@ def run_diarization(
     if not embedding_model.exists():
         raise FileNotFoundError(f"Modelo de embeddings no encontrado: {embedding_model}")
 
+    _set_high_oom_score()
     samples, sample_rate = _read_wav_float32(wav_path)
     diarizer = None
     try:

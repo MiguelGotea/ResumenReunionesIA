@@ -438,8 +438,15 @@ def diarize_wav(
             text=True,
         )
         if proc.returncode != 0:
+            err_msg = proc.stderr.strip() or proc.stdout.strip()
+            if proc.returncode in (-9, 137):
+                log.warning(
+                    f"Diarización excedió la RAM disponible del VPS (exit={proc.returncode}, {dur_s:.1f}s); "
+                    "se continuará la transcripción completa con SPEAKER_00."
+                )
+                return []
             raise RuntimeError(
-                f"diarize_worker falló (exit={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                f"diarize_worker falló (exit={proc.returncode}): {err_msg}"
             )
         payload = json.loads(out_json.read_text(encoding="utf-8"))
         diar_out = payload["segments"]
@@ -679,19 +686,52 @@ def transcribe_audio_file(
 
     wav_path = work_dir / "final.wav"
     chunks_dir = work_dir / "flac_chunks"
+    groq_cache_path = output_dir / "groq_cache.json"
 
     try:
         duration_s = convert_to_wav_16k_mono(input_audio_path, wav_path)
-        chunks = split_wav_to_flac_chunks(wav_path, chunks_dir, duration_s)
 
-        all_words, groq_segments, tokens_used = transcribe_chunks_parallel(
-            chunks=chunks,
-            acquire_token=acquire_token,
-            report_token_error=report_token_error,
-            model=groq_model,
-            language=language,
-            prompt=prompt,
-        )
+        cached = None
+        if groq_cache_path.exists():
+            try:
+                cand = json.loads(groq_cache_path.read_text(encoding="utf-8"))
+                if abs(float(cand.get("duration_s", -1)) - duration_s) < 2.0:
+                    cached = cand
+                    log.info(f"Reutilizando caché de Groq ({groq_cache_path.name}) para evitar re-consumir tokens.")
+            except Exception:
+                cached = None
+
+        if cached is not None:
+            all_words = cached["all_words"]
+            groq_segments = cached["groq_segments"]
+            tokens_used = cached["tokens_used"]
+            chunks_count = int(cached["chunks_count"])
+        else:
+            chunks = split_wav_to_flac_chunks(wav_path, chunks_dir, duration_s)
+            chunks_count = len(chunks)
+            all_words, groq_segments, tokens_used = transcribe_chunks_parallel(
+                chunks=chunks,
+                acquire_token=acquire_token,
+                report_token_error=report_token_error,
+                model=groq_model,
+                language=language,
+                prompt=prompt,
+            )
+            groq_cache_path.write_text(
+                json.dumps(
+                    {
+                        "duration_s": duration_s,
+                        "chunks_count": chunks_count,
+                        "all_words": all_words,
+                        "groq_segments": groq_segments,
+                        "tokens_used": tokens_used,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            # Liberar los FLAC temporales antes de correr diarización en RAM limitada
+            shutil.rmtree(chunks_dir, ignore_errors=True)
 
         diar_segments = diarize_wav(
             wav_path=wav_path,
@@ -709,7 +749,7 @@ def transcribe_audio_file(
             merged_segments=merged_segments,
             duration_s=duration_s,
             tokens_used=tokens_used,
-            chunks_count=len(chunks),
+            chunks_count=chunks_count,
             model_name=groq_model,
         )
 
@@ -717,6 +757,7 @@ def transcribe_audio_file(
         md_path = output_dir / "result.md"
         json_path.write_text(json.dumps(result_json, ensure_ascii=False, indent=2), encoding="utf-8")
         md_path.write_text(result_md, encoding="utf-8")
+        groq_cache_path.unlink(missing_ok=True)
 
         return {
             "json_path": json_path,
@@ -724,7 +765,7 @@ def transcribe_audio_file(
             "duration_s": duration_s,
             "speakers": result_json["transcription"]["speakers"],
             "segments_count": len(merged_segments),
-            "chunks_count": len(chunks),
+            "chunks_count": chunks_count,
             "tokens_used": tokens_used,
         }
     finally:
