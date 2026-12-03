@@ -558,7 +558,7 @@ PORT=8888
 ### Fase 8 — Dar de baja `reuniones.batidospitaya.com`
 - [x] Confirmar migración completa de ERP y Reloj (incluyendo las 19 sesiones históricas V1)
 - [x] Limpiar configuración obsoleta del repositorio (`install/setup.sh`, `reuniones.batidospitaya.com.conf`, `deploy.yml`, `README.md`)
-- [ ] Eliminar vhost Nginx, certificado SSL y registro DNS anterior en el VPS / proveedor DNS
+- [x] Eliminar vhost Nginx, certificado SSL y registro DNS anterior en el VPS / proveedor DNS
 
 ---
 
