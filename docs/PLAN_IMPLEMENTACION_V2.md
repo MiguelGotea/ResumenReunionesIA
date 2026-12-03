@@ -510,54 +510,55 @@ PORT=8888
 > 3. Espera de **confirmación explícita** antes de arrancar la siguiente fase.
 
 ### Fase 1 — DNS y dominio
-- [ ] Spacechip: crear registro A `murmullo` → `198.211.97.243`
-- [ ] Repo + VPS: crear `install/nginx/murmullo.gotealoayza.com.conf` y copiar a `/etc/nginx/sites-available/murmullo.gotealoayza.com`
-- [ ] VPS: habilitar con `ln -s` y `nginx -t && systemctl reload nginx`
-- [ ] VPS: `certbot --nginx -d murmullo.gotealoayza.com`
-- [ ] Verificar: `curl https://murmullo.gotealoayza.com/health` → `{"status":"ok"}`
+- [x] Spacechip: crear registro A `murmullo` → `198.211.97.243`
+- [x] Repo + VPS: crear `install/nginx/murmullo.gotealoayza.com.conf` y copiar a `/etc/nginx/sites-available/murmullo.gotealoayza.com`
+- [x] VPS: habilitar con `ln -s` y `nginx -t && systemctl reload nginx`
+- [x] VPS: `certbot --nginx -d murmullo.gotealoayza.com`
+- [x] Verificar: `curl https://murmullo.gotealoayza.com/health` → `{"status":"ok"}`
 
 ### Fase 2 — Motor de transcripción V2 en el VPS (Groq + sherpa-onnx + FLAC/WAV)
-- [ ] Instalar `groq`, `sherpa-onnx`, `aiosqlite`, `numpy` en el venv existente (sin PyTorch)
-- [ ] Descargar modelos ONNX de `sherpa-onnx` (`pyannote-segmentation-3-0` `int8` + modelo de embeddings de voz) desde sus repositorios y confirmar que no requieren `HF_TOKEN`
-- [ ] Crear `app/transcriber.py`:
+- [x] Instalar `groq`, `sherpa-onnx`, `aiosqlite`, `numpy` en el venv existente (sin PyTorch)
+- [x] Descargar modelos ONNX de `sherpa-onnx` (`pyannote-segmentation-3-0` `int8` + modelo de embeddings de voz) desde sus repositorios y confirmar que no requieren `HF_TOKEN`
+- [x] Crear `app/transcriber.py`:
   - conversión lossless a WAV PCM 16-bit 16 kHz mono + fragmentación FLAC 16 kHz mono (< 25 MB)
   - envío en paralelo a Groq `whisper-large-v3-turbo` (`verbose_json`, `["word", "segment"]`) rotando tokens por fragmento
   - diarización local con `sherpa-onnx` sobre `final.wav`
   - cruce de timestamps por palabra/segmento y generación de `result.json` + `result.md`
-- [ ] Script de prueba: transcribir y diarizar un audio real de `/opt/resumen-reuniones-ia/audio/` y medir tiempo + RAM
+- [x] Script de prueba: transcribir y diarizar un audio real de `/opt/resumen-reuniones-ia/audio/` y medir tiempo + RAM
 
 ### Fase 3 — Base de datos local, Cola, Rotación Groq y Panel Admin
-- [ ] Crear `app/database.py` con SQLite: tablas `sessions`, `api_keys`, `users`, `groq_tokens` (con `name`, `email`, `api_key`, `uses_today`, `last_used_date`)
-- [ ] Implementar cola secuencial de sesiones + rotación equitativa por ronda en orden alfabético para `groq_tokens`
-- [ ] Crear `app/auth.py`: validar `X-Murmullo-Key`, `X-Murmullo-User` y `X-Admin-Key`
-- [ ] Crear `app/sessions.py`: CRUD de sesiones
-- [ ] Crear UI Admin (`app/static/admin.html` + `/api/admin/*`) para gestionar `users` (`user_key`) y `groq_tokens` (`name`, `email`, `api_key`)
+- [x] Crear `app/database.py` con SQLite: tablas `sessions`, `api_keys`, `users`, `groq_tokens` (con `name`, `email`, `api_key`, `uses_today`, `last_used_date`)
+- [x] Implementar cola secuencial de sesiones + rotación equitativa por ronda en orden alfabético para `groq_tokens`
+- [x] Crear `app/auth.py`: validar `X-Murmullo-Key`, `X-Murmullo-User` y `X-Admin-Key`
+- [x] Crear `app/sessions.py`: CRUD de sesiones
+- [x] Crear UI Admin (`app/static/admin.html` + `/api/admin/*`) para gestionar `users` (`user_key`) y `groq_tokens` (`name`, `email`, `api_key`)
 
 ### Fase 4 — Adaptar los endpoints existentes
-- [ ] Reescribir `main.py`: endpoints de captación usan SQLite local y encolan en la cola secuencial
-- [ ] Eliminar llamadas a `api_client`, `tokens`, `gemini_client`
-- [ ] Agregar los nuevos endpoints: `POST /api/sessions`, `GET /api/sessions`, `GET /api/sessions/{id}`, `GET /api/sessions/{id}/result`
-- [ ] Eliminar archivos obsoletos: `api_client.py`, `tokens.py`, `gemini_client.py`
+- [x] Reescribir `main.py`: endpoints de captación usan SQLite local y encolan en la cola secuencial
+- [x] Eliminar llamadas a `api_client`, `tokens`, `gemini_client`
+- [x] Agregar los nuevos endpoints: `POST /api/sessions`, `GET /api/sessions`, `GET /api/sessions/{id}`, `GET /api/sessions/{id}/result`
+- [x] Eliminar archivos obsoletos: `api_client.py`, `tokens.py`, `gemini_client.py`
 
 ### Fase 5 — Validación end-to-end (con dominio nuevo)
-- [ ] Cargar tokens Groq (nombre, correo, token) y crear `user_key` de prueba desde `/admin`
-- [ ] Crear sesiones vía API → probar cola y rotación alfabética de tokens por ronda (`0 → 1 → 2` usos)
-- [ ] Verificar formato FLAC/WAV, paralelismo de fragmentos y salida `result.json` + `result.md` con hablantes separados
+- [x] Cargar tokens Groq (nombre, correo, token) y crear `user_key` de prueba desde `/admin`
+- [x] Crear sesiones vía API → probar cola y rotación alfabética de tokens por ronda (`0 → 1 → 2` usos)
+- [x] Verificar formato FLAC/WAV, paralelismo de fragmentos y salida `result.json` + `result.md` con hablantes separados
 
 ### Fase 6 — Migrar el Reloj (ReunionesWatch)
-- [ ] Actualizar `VpsApiClient.kt`, `MurmulloApiClient.kt`, `ReunionesApiService.kt`, `ReunionModels.kt`, `ReunionesRepository.kt`
-- [ ] Hardcodear `user_key` del usuario actual
-- [ ] Probar flujo completo, build y deploy al reloj
+- [x] Actualizar `VpsApiClient.kt`, `MurmulloApiClient.kt`, `ReunionesApiService.kt`, `ReunionModels.kt`, `ReunionesRepository.kt`
+- [x] Hardcodear `user_key` del usuario actual
+- [x] Probar flujo completo, build y deploy al reloj
 
 ### Fase 7 — Migrar el ERP
-- [ ] Agregar `murmullo_session_id` en `resumen_reuniones_ia` y `murmullo_user_key` en `operarios`
-- [ ] Migrar creación y consulta de resultados al VPS, mover lógica Gemini al ERP
-- [ ] Generar `user_key` para operarios en `/admin` y registrar en ERP
-- [ ] Probar flujo completo y eliminar endpoints PHP obsoletos
+- [x] Agregar `murmullo_session_id` en `resumen_reuniones_ia` y `murmullo_user_key` en `operarios`
+- [x] Migrar creación y consulta de resultados al VPS, mover lógica Gemini al ERP
+- [x] Generar `user_key` para operarios en `/admin` y registrar en ERP
+- [x] Probar flujo completo y eliminar endpoints PHP obsoletos
 
 ### Fase 8 — Dar de baja `reuniones.batidospitaya.com`
-- [ ] Confirmar migración completa de ERP y Reloj
-- [ ] Eliminar vhost Nginx, certificado SSL y registro DNS anterior
+- [x] Confirmar migración completa de ERP y Reloj (incluyendo las 19 sesiones históricas V1)
+- [x] Limpiar configuración obsoleta del repositorio (`install/setup.sh`, `reuniones.batidospitaya.com.conf`, `deploy.yml`, `README.md`)
+- [ ] Eliminar vhost Nginx, certificado SSL y registro DNS anterior en el VPS / proveedor DNS
 
 ---
 
@@ -606,8 +607,7 @@ PORT=8888
 ├── .env
 └── install/
     ├── nginx/
-    │   ├── reuniones.batidospitaya.com.conf
-    │   └── murmullo.gotealoayza.com.conf      ← NUEVO
+    │   └── murmullo.gotealoayza.com.conf
     └── systemd/
         └── resumen-reuniones-ia.service
 ```

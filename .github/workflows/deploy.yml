@@ -100,7 +100,7 @@ jobs:
             echo "⚠️  Primer deploy detectado (no existe venv)."
             echo "👉 Ahora que los archivos están sincronizados, conéctate por SSH al VPS y ejecuta:"
             echo "   cd ${{ secrets.DO_PATH }} && bash install/setup_vps.sh"
-            echo "   bash install/setup.sh"
+            echo "   bash install/setup_murmullo.sh"
           fi
         EOF
 
@@ -109,5 +109,5 @@ jobs:
         echo "✅ resumen-reuniones-ia desplegado correctamente"
         echo "📁 Ruta VPS: ${{ secrets.DO_PATH }}"
         echo "🌐 VPS: ${{ secrets.DO_HOST }}"
-        echo "🌐 URL: https://reuniones.batidospitaya.com"
+        echo "🌐 URL: https://murmullo.gotealoayza.com"
         echo "📊 Ver logs: journalctl -u resumen-reuniones-ia -f"

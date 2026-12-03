@@ -1,100 +1,57 @@
-# Resumen de Reuniones IA — Batidos Pitaya
+# Murmullo V2 (`ResumenReunionesIA`) — Captación y Transcripción Diarizada
 
-Herramienta de grabación de reuniones corporativas con **transcripción literal** y **resumen ejecutivo** generado por IA (Gemini).
+Servicio autónomo de grabación por fragmentos, transcripción paralela (**Groq `whisper-large-v3-turbo`** sobre FLAC 16 kHz mono) y diarización local de hablantes (**`sherpa-onnx`** `pyannote 3.0 int8` + `nemo_en_titanet_small.onnx` sobre WAV 16 kHz mono), desplegado en **`https://murmullo.gotealoayza.com`**.
 
-> **Estado**: 🟢 En Producción (Desplegado en ERP y VPS)
+> **Estado**: Producción (V2 desacoplado de la BD del ERP; atiende a ERP Batidos Pitaya, ReunionesWatch y clientes externos por `user_key`).
 
 ---
 
-## 🏗️ Arquitectura del Sistema
-
-El flujo End-to-End se divide en tres componentes:
+## Arquitectura del Sistema
 
 ```text
-ERP (Hostinger)                   API (Hostinger)                  VPS (DigitalOcean)
-──────────────────────            ──────────────────────           ────────────────────────────
-modulos/sistemas/                 api/resumen_reuniones_ia/        /opt/resumen-reuniones-ia/
-resumen_reuniones.php  ────────▶  crear.php          ◀──────────▶  app/main.py (FastAPI)
-(genera token, abre VPS)          obtener_por_token.php              app/audio.py (fragmentos)
-                                  actualizar_estado.php              app/gemini_client.py
-                                  guardar_resultado.php              app/static/ (UI grabación)
-                                  obtener_key_gemini.php
-                                  aprobar.php
-
-BD MySQL (Hostinger)
-  └── resumen_reuniones_ia (Tabla central de estados)
+Clientes (ERP / Reloj Wear OS / Externos)               VPS DigitalOcean (murmullo.gotealoayza.com)
+──────────────────────────────────────────              ──────────────────────────────────────────
+ERP (Hostinger)  ──┐                                    /opt/resumen-reuniones-ia/
+  resumen_reuniones.php                                   ├── app/main.py          (FastAPI + cola)
+  murmullo_erp_helper.php (Gemini en PHP)                 ├── app/sessions.py      (SessionQueue)
+                                   ── X-Murmullo-Key ─▶   ├── app/transcriber.py   (Groq FLAC + sherpa-onnx)
+Reloj Wear OS    ──┘               ── X-Murmullo-User ─▶  ├── app/diarize_worker.py (ventanas 20m, low-RAM)
+  ReunionesWatch (Android)                                ├── app/database.py      (SQLite data/murmullo.db)
+                                                          ├── app/auth.py          (aislamiento por user_key)
+                                                          └── app/static/          (UI grabación + /admin)
 ```
 
----
-
-## 🛠️ Flujo de Grabación y Procesamiento
-
-1. **Creación**: El usuario en el ERP (`resumen_reuniones.php`) crea una reunión. La API en Hostinger genera un token válido por 6 horas y devuelve el enlace al VPS.
-2. **Setup y UI**: El ERP abre el enlace `reuniones.batidospitaya.com/?token=XYZ`. La interfaz (FastAPI Sirviendo `grabacion.js`) verifica el token llamando a `GET /api/info/{token}`.
-3. **Grabación Continua**: Al presionar Empezar, el navegador graba el audio usando `MediaRecorder` y hace un `POST /api/fragmento/{token}` cada 60 segundos.
-4. **Finalizar**: Al presionar Finalizar, se gatilla `POST /api/finalizar/{token}` que lanza un `Background Task` y retorna éxito inmediato para no bloquear el UI del usuario.
-5. **Procesamiento de IA (Background)**:
-   - `ffmpeg` concatena los fragmentos webm.
-   - Sube el archivo de audio usando *Google Gemini Files API*.
-   - Promptea a Gemini (flash) para que **primero genere una transcripción literal** y luego un **resumen ejecutivo** con formato rígido.
-   - Guarda el Markdown resultante en la BD (`actualizar_estado.php`).
-   - Borra el audio temporal de los servidores de Google Gemini por privacidad.
-6. **Aprobación y Limpieza**: Desde el ERP, el usuario valida el resumen y (si está todo OK) le da Aprobar. Esto gatilla `DELETE /api/audio/{id}` en el VPS, **borrando definitivamente el audio del disco duro del VPS**.
+- **Aislamiento estricto por `user_key` (`uk_...`)**: cada usuario consulta sus propias sesiones sin importar la herramienta de origen (`ERP_PITAYA`, `RELOJ_PITAYA`, etc.); listar por `source` sin `user_key` está bloqueado (`401`).
+- **Metadatos de negocio en el cliente**: `tipo_reunion` y `colaboradores` viven únicamente en el ERP; el VPS entrega `.json` + `.md` diarizado y el audio por `/api/audio_descarga/{token}`.
 
 ---
 
-## 🧩 Modificaciones y Correcciones Críticas (Julio 2026)
+## Flujo End-to-End
 
-Para futuras referencias, ten en cuenta estos arreglos realizados en el sistema si surge un error similar:
-
-1. **Idempotencia en Máquina de Estados**: El endpoint de actualización de estado (`/api/estado/` y el PHP `actualizar_estado.php`) fue modificado para ser **idempotente**. Si el navegador envía dos veces que está "grabando", ya no falla con un código 422, simplemente responde con éxito. Esto previene que errores de doble-clic o recargas de página interfieran con la BD.
-2. **Transcripción Literal**: Gemini no guardaba la transcripción al principio, lo que impedía auditar los resúmenes. Ahora el Prompt maestro en `gemini_client.py` fuerza a la IA a escribir toda la transcripción en crudo bajo `## Transcripción` antes que el resumen. El frontend del ERP (con JavaScript) intercepta ese encabezado y lo coloca en un acordeón plegable para no saturar la pantalla.
-3. **Validación de Token Flexible**: FastAPI verificaba exactamente `len == 48`. A veces el token llegaba distinto. Se aflojó la validación en `tokens.py` delegando el rechazo real a la API del Hostinger si no encuentra el Hash.
-4. **Manejo de Renderizado (ERP)**: Se corrigió el patrón estructural del ERP para igualarlo a `cupones.php` (`renderMenuLateral($cargoOperario)`, `renderHeader(...)`), y marcado de sub-contenedores (main/sub-container).
-
----
-
-## ⚙️ Configuración y Despliegue (VPS)
-
-### Variables de Entorno (`.env` del VPS)
-
-| Variable | Descripción |
-|----------|-------------|
-| `REUNIONES_API_TOKEN` | Token para que el VPS escriba en la API (`RESUMEN_TOKEN_VPS` de `auth.php`) |
-| `REUNIONES_API_BASE_URL` | `https://api.batidospitaya.com/api/resumen_reuniones_ia` |
-| `RESUMEN_TOKEN_ERP` | Token para verificar que una solicitud de borrado venga del ERP (`RESUMEN_TOKEN_ERP` de `auth.php`) |
-| `AUDIO_DIR` | `/opt/resumen-reuniones-ia/audio` |
-| `PORT` | `8888` |
-
-### Comandos de Mantenimiento (VPS)
-
-Estos comandos son útiles si entras por SSH al VPS (`ssh root@198.211.97.243`):
-
-```bash
-# Ver el estado y los logs de la app en vivo (crucial para debugear Gemini)
-journalctl -u resumen-reuniones-ia -f
-
-# Reiniciar el servicio (aplica los cambios del código si editas cosas localmente en el VPS)
-systemctl restart resumen-reuniones-ia
-
-# Verificar qué fragmentos de audio aún no han sido aprobados/borrados
-ls -lh /opt/resumen-reuniones-ia/audio/
-```
-
-### Despliegues Automáticos (CI/CD)
-
-Cualquier cambio hecho aquí deberá subirse mediante el script de sistema y usará `GitHub Actions` para sincronizar solo con el VPS.
-
-```bash
-.\.scripts\gitpush.ps1 "Tu mensaje descriptivo (ej: fix: mejora del prompt IA)"
-```
-Esto mandará los archivos a Github, y el `deploy.yml` hará rsync y un `systemctl restart`. NO necesitas entrar al VPS para desplegar cambios de código.
+1. **Creación**: el cliente llama a `POST /api/sessions` con `X-Murmullo-Key` y `X-Murmullo-User` -> recibe `session_id`, `token` y `recording_url` (`https://murmullo.gotealoayza.com/?token=...`).
+2. **Captación**: la interfaz web (`grabacion.js`) o el reloj suben fragmentos vía `POST /api/fragmento/{token}` y actualizan pausa/grabación vía `POST /api/estado/{token}`.
+3. **Finalización y Cola**: `POST /api/finalizar/{token}` encola la sesión en `SessionQueue` (1 sesión a la vez).
+4. **Transcripción y Diarización**:
+   - Convierte a WAV PCM 16-bit 16 kHz mono y fragmenta en FLAC `< 25 MB`.
+   - Envía los fragmentos en paralelo a Groq `whisper-large-v3-turbo` rotando equitativamente las cuentas de `groq_tokens` (`uses_today ASC, LOWER(name) ASC`).
+   - Ejecuta `diarize_worker.py` en subproceso aislado (`nice -n 10`; para audios > 40 min procesa en ventanas de 20 min y unifica hablantes por similitud de embeddings TitaNet).
+   - Genera `jobs/<session_id>/result.json` y `result.md`.
+5. **Consumo y Borrado**:
+   - El ERP descarga `result?format=md` y `result?format=json` y ejecuta el análisis corporativo con Gemini en PHP.
+   - Al aprobar en el ERP (`DELETE /api/sessions/{id}/audio`), el audio físico se elimina definitivamente del VPS.
 
 ---
 
-## ⚠️ Posibles Errores Futuros y sus Soluciones
+## Panel Admin y Despliegue
 
-- **401 Unauthorized desde el VPS a Hostinger**: Significa que `REUNIONES_API_TOKEN` cambió o no concuerda con `RESUMEN_TOKEN_VPS` en `auth.php`.
-- **422 en la grabadora (UI)**: Revisa los logs de journalctl en el VPS. A veces un error de conexión entre VPS y Hostinger al crear el estado hace fallar la grabación.
-- **Audios no se borran tras aprobar**: Revisa el Nginx del VPS. `client_max_body_size` debe permitir el tráfico, pero si no se borran los audios tras aprobar en el ERP, significa que el token `RESUMEN_TOKEN_ERP` del `.env` del VPS es incorrecto.
-- **Gemini devuelve fallo o 500 (API Exhausted / Quota)**: Ver los logs en `journalctl`. Ocurre si el audio es obscenamente largo (mayor al límite por minuto/día de la API). Múltiples reintentos pueden arreglarlo si es por throttling. Si la key de Gemini muere por completo, recuerda que existe un endpoint en la API de Hostinger (`obtener_key_gemini.php`) que el VPS usa para hacer "rotación diaria" en la tabla `ia_proveedores_api`. Revisa esa tabla del ERP.
+- **Panel Admin**: `https://murmullo.gotealoayza.com/admin` (protegido con `ADMIN_PANEL_KEY` en `.env`) para administrar `api_keys`, `users` (`uk_...`) y `groq_tokens`.
+- **Despliegue automático**:
+  ```powershell
+  .\.scripts\gitpush.ps1 "chore: tu mensaje"
+  ```
+- **Logs en vivo en el VPS**:
+  ```bash
+  journalctl -u resumen-reuniones-ia -n 80 --no-pager
+  journalctl -u resumen-reuniones-ia -f
+  ```
+- **Migración de históricos V1**: ver [MIGRACION_HISTORICOS_RONDAS.md](docs/MIGRACION_HISTORICOS_RONDAS.md).
